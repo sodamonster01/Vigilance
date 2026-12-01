@@ -1,6 +1,6 @@
 local ADDON_NAME, VG = ...
 
-VG.VERSION = "0.7.0"
+VG.VERSION = "0.7.1"
 
 -- =========================================================================
 -- SHOCKADIN MATCHUP TABLE (Tuned for Vaehl's Paladin)
@@ -2345,7 +2345,6 @@ refreshBookFrame = function()
         elseif bookTab == "BGLOG" and it.rec then
             r._win:Hide()
             r._loss:Hide()
-            r._act:Hide()
             local mr = it.rec
             local resTag = (mr.result == "WIN") and "|cff34d399[WIN]|r"
                 or ((mr.result == "LOSS") and "|cfff87171[LOSS]|r" or "|cfff59e0b[LIVE]|r")
@@ -2357,10 +2356,44 @@ refreshBookFrame = function()
             local statsSep = (dmgStr ~= "" and healStr ~= "") and " · " or ""
             local extra = (dmgStr ~= "" or healStr ~= "") and (dmgStr .. statsSep .. healStr .. " · ") or ""
             r._bot:SetText(string.format("%s%s · %s", extra, mr.char or "Player", formatAgo(mr.updatedAt or mr.t)))
+            r._act:Show()
+            r._act._label:SetText((mr.result == "WIN") and "->Loss" or "->Win")
+            r._act:SetScript("OnClick", function()
+                local bg = VG.db and VG.db.pvpRecord and VG.db.pvpRecord.bg
+                if not bg then return end
+                mr.result = (mr.result == "WIN") and "LOSS" or "WIN"
+                local wCnt, lCnt = 0, 0
+                for _, m in ipairs(bg.matchLog or {}) do
+                    if type(m) == "table" then
+                        if m.result == "WIN" then wCnt = wCnt + 1
+                        elseif m.result == "LOSS" then lCnt = lCnt + 1 end
+                    end
+                end
+                bg.wins = wCnt
+                bg.losses = lCnt
+                refreshBookFrame()
+            end)
             r._del:Show()
             r._del:SetScript("OnClick", function()
-                if VG.db.pvpRecord and VG.db.pvpRecord.bg and VG.db.pvpRecord.bg.matchLog then
-                    table.remove(VG.db.pvpRecord.bg.matchLog, it.bgIdx)
+                local bg = VG.db and VG.db.pvpRecord and VG.db.pvpRecord.bg
+                if bg and bg.matchLog then
+                    table.remove(bg.matchLog, it.bgIdx)
+                    local tKB, tHK, tD, tW, tL = 0, 0, 0, 0, 0
+                    for _, m in ipairs(bg.matchLog) do
+                        if type(m) == "table" then
+                            tKB = tKB + (m.kb or 0)
+                            tHK = tHK + (m.hk or 0)
+                            tD = tD + (m.deaths or 0)
+                            if m.result == "WIN" then tW = tW + 1
+                            elseif m.result == "LOSS" then tL = tL + 1 end
+                        end
+                    end
+                    bg.matches = #bg.matchLog
+                    bg.kills = tKB
+                    bg.hks = tHK
+                    bg.deaths = tD
+                    bg.wins = tW
+                    bg.losses = tL
                 end
                 refreshBookFrame()
             end)
@@ -2767,6 +2800,7 @@ end
 -- BATTLEGROUND K/D & MATCH LOG (Exact Delta Sync from Live BG Scoreboard)
 -- =========================================================================
 local activeBGMatch = nil
+local chatBGWinner = nil -- 1 = Alliance, 0 = Horde (parsed from BG win chat announcement)
 
 local function safeNum(v)
     if v == nil or isSecret(v) then return 0 end
@@ -2860,6 +2894,11 @@ local function readMyBGScore()
 end
 
 local function isBGMatchComplete()
+    if chatBGWinner == 0 or chatBGWinner == 1 then return true end
+    if GetBattlefieldWinner then
+        local w = safeCall(GetBattlefieldWinner)
+        if w == 0 or w == 1 then return true end
+    end
     if C_PvP and C_PvP.IsMatchComplete then
         local done = safeCall(C_PvP.IsMatchComplete)
         if done ~= nil then return done == true end
@@ -2870,19 +2909,13 @@ local function isBGMatchComplete()
             return st == Enum.PvPMatchState.Complete or st == Enum.PvPMatchState.PostRound
         end
     end
-    if GetBattlefieldWinner then
-        local w = safeCall(GetBattlefieldWinner)
-        return (w == 0 or w == 1)
-    end
     return false
 end
 
 local function getBGWinnerFaction()
     if not isBGMatchComplete() then return nil end
-    if C_PvP and C_PvP.GetActiveMatchWinner then
-        local w = safeCall(C_PvP.GetActiveMatchWinner)
-        if w == 0 or w == 1 then return w end
-    end
+    if chatBGWinner == 0 or chatBGWinner == 1 then return chatBGWinner end
+    -- Prefer legacy GetBattlefieldWinner() (Forever 1.60.1 C_PvP.GetActiveMatchWinner() always returns 0!)
     if GetBattlefieldWinner then
         local w = safeCall(GetBattlefieldWinner)
         if w == 0 or w == 1 then return w end
@@ -3311,6 +3344,10 @@ safeRegEv("PVP_MATCH_ACTIVE")
 safeRegEv("PVP_MATCH_STATE_CHANGED")
 safeRegEv("PVP_MATCH_COMPLETE")
 safeRegEv("PLAYER_PVP_KILLS_CHANGED")
+safeRegEv("CHAT_MSG_BG_SYSTEM_NEUTRAL")
+safeRegEv("CHAT_MSG_BG_SYSTEM_ALLIANCE")
+safeRegEv("CHAT_MSG_BG_SYSTEM_HORDE")
+safeRegEv("CHAT_MSG_SYSTEM")
 
 local ticker = nil
 local bgTickCount = 0
@@ -3361,10 +3398,12 @@ evFrame:SetScript("OnEvent", function(_, event, arg1)
         ensureMinimapButton()
         if threatFrame then threatFrame:Hide() end
         if isInBattleground() then
+            chatBGWinner = nil
             if RequestBattlefieldScoreData then pcall(RequestBattlefieldScoreData) end
             C_Timer.After(1.5, VG.RefreshBGForecast)
         else
             activeBGMatch = nil
+            chatBGWinner = nil
             if bgFrame then bgFrame:Hide() end
             C_Timer.After(1.0, sweepVisibleNameplates)
         end
@@ -3435,6 +3474,19 @@ evFrame:SetScript("OnEvent", function(_, event, arg1)
         end
         flushSessionTrafficToDB()
 
+    elseif event == "CHAT_MSG_BG_SYSTEM_NEUTRAL" or event == "CHAT_MSG_BG_SYSTEM_ALLIANCE"
+        or event == "CHAT_MSG_BG_SYSTEM_HORDE" or event == "CHAT_MSG_SYSTEM" then
+        if isInBattleground() and type(arg1) == "string" then
+            local low = arg1:lower()
+            if low:find("alliance wins", 1, true) or low:find("alliance is victorious", 1, true) then
+                chatBGWinner = 1
+                C_Timer.After(0.4, VG.RefreshBGForecast)
+            elseif low:find("horde wins", 1, true) or low:find("horde is victorious", 1, true) then
+                chatBGWinner = 0
+                C_Timer.After(0.4, VG.RefreshBGForecast)
+            end
+        end
+
     elseif event == "UPDATE_BATTLEFIELD_SCORE" or event == "UPDATE_BATTLEFIELD_STATUS"
         or event == "PVP_MATCH_ACTIVE" or event == "PVP_MATCH_STATE_CHANGED"
         or event == "PVP_MATCH_COMPLETE" or event == "PLAYER_PVP_KILLS_CHANGED" then
@@ -3478,7 +3530,8 @@ SlashCmdList["VIGILANCE"] = function(msg)
         local sc = readMyBGScore()
         local done = isBGMatchComplete()
         local w = getBGWinnerFaction()
-        local rawW = (C_PvP and C_PvP.GetActiveMatchWinner) and safeCall(C_PvP.GetActiveMatchWinner) or nil
+        local rawActiveW = (C_PvP and C_PvP.GetActiveMatchWinner) and safeCall(C_PvP.GetActiveMatchWinner) or nil
+        local rawLegacyW = GetBattlefieldWinner and safeCall(GetBattlefieldWinner) or nil
         local lhk = getLifetimeHKs()
         local skb = getCareerKillingBlows()
         local myGuid = safeCall(UnitGUID, "player")
@@ -3489,8 +3542,8 @@ SlashCmdList["VIGILANCE"] = function(msg)
                 tostring(isSecret(gInfo.killingBlows)), tostring(isSecret(gInfo.honorableKills)),
                 tostring(isSecret(gInfo.deaths)), tostring(isSecret(gInfo.damageDone)))
         end
-        print(string.format("|cff38bdf8[Vigilance BG Debug]|r inBG=%s scores=%s done=%s win=%s(raw=%s) lifeHK=%s statKB=%s%s",
-            tostring(inBG), tostring(nScores), tostring(done), tostring(w), tostring(rawW), tostring(lhk), tostring(skb), secFlags))
+        print(string.format("|cff38bdf8[Vigilance BG Debug]|r inBG=%s scores=%s done=%s win=%s(leg=%s,act=%s,chat=%s) lifeHK=%s statKB=%s%s",
+            tostring(inBG), tostring(nScores), tostring(done), tostring(w), tostring(rawLegacyW), tostring(rawActiveW), tostring(chatBGWinner), tostring(lhk), tostring(skb), secFlags))
         if sc then
             print(string.format("  readScore: KB=%d HK=%d D=%d Dmg=%d Heal=%d", sc.kb, sc.hk, sc.deaths, sc.dmg, sc.heal))
         else
