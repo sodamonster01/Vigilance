@@ -1,13 +1,13 @@
-# Vigilance — HANDOFF (v0.6.0)
+# Vigilance — HANDOFF (v0.7.0)
 
 **Target Client:** World of Warcraft: Forever (`1.60.1`, `## Interface: 16001`)  
 **Live Workspace Path:** `World of Warcraft/_forever_/Interface/AddOns/Vigilance/`  
 **SavedVariables:** `VigilanceDB` (live-exported to Waystone via `wow_bridge.py` at `/vigilance.json`)  
-**Footprint:** 1 standalone Lua module (`Vigilance.lua`, 2,847 lines, zero external libraries, zero `COMBAT_LOG_EVENT_UNFILTERED`).
+**Footprint:** 1 standalone Lua module (`Vigilance.lua`, ~3,440 lines, zero external libraries, zero `COMBAT_LOG_EVENT_UNFILTERED`).
 
 ---
 
-## Purpose & Matchup Charter (Tuned for Vaehl's Shockadin Paladin — Vigil Andorhal, L36)
+## Purpose & Matchup Charter (Tuned for Vaehl's Shockadin Paladin — Vigil Andorhal, L37)
 - **RUN (Danger Red — Level Gap Override):** Any enemy player **+6 levels or higher** above you up through **`??` Skull** (overrides class tier on HUD sort, border, chime, and tooltips)
 - **MEAN (Crimson — Kite / Mana Drain / Dispel):** `Warlock`, `Mage`, `Hunter`, `Priest`
 - **SLOG (Amber — Even / Attrition):** `Druid`, `Shaman`
@@ -15,7 +15,12 @@
 
 ---
 
-## Features (v0.6.0)
+## Features (v0.7.0)
+0. **Minimap Ring Button (`VIG`) & Separated World PvP vs. Battleground K/D Record (`VigilanceDB.pvpRecord`):**
+   - Draggable crimson **`VIG`** minimap ring button (`28×28`, default angle `144°` directly below AzMet's `AM` button at `115°`, toggleable via `/vig minimap`). Left-click opens `[BOOK]`, right-click jumps straight to `BG LOG` (in BG) or `WORLD PVP` (open world), hover displays live separated World PvP K/D, Battleground KB/HK-D & W-L, and Grudge counts.
+   - **Separated PvP Kill/Death Tracking:**
+     - **World PvP (`pvpRecord.world`):** Auto-backfilled from existing `kills` & `PVP_DEATH` map events; records every open-world PvP kill and every open-world PvP death attributed to an enemy player (via `lastAggressor` / `engaged` fallback — PvE deaths never contaminate PvP totals), browsable in `[BOOK] -> WORLD PVP` with a `KILLS | DEATHS` toggle.
+     - **Battlegrounds (`pvpRecord.bg`):** Exact delta sync from `C_PvP.GetScoreInfo` / `GetBattlefieldScore` (`killingBlows`, `honorableKills`, `deaths`, `damageDone`, `healingDone`) + `GetBattlefieldWinner()` (`WIN`/`LOSS`), reload-safe mid-match, surfaced live in the BG HUD footer, in the persistent `[BOOK]` Scoreboard Strip, in the dedicated **`BG LOG`** tab (`/vig bglog`), and via `/vig kd`.
 1. **World Map Death & PvP Heatmap Overlay (`VigilanceDB.mapEvents`, `/vig maptest`):**
    - Taint-free overlay parented to `WorldMapFrame:GetCanvas()` (`FrameLevel 2520+` so pins stay cleanly above Blizzard explored-map overlay patches) + unzoomed `BOTTOMLEFT` corner toolbar (`ALL | PVP | DEATHS | OFF`) on `WorldMapFrame.ScrollContainer` hooked via `OnShow` + `hooksecurefunc(WorldMapFrame, "OnMapChanged", ...)`.
    - Records exact `(uiMapID, x, y)` coordinates on open-world **PvP Kills** (emerald pin), **PvP Deaths** (crimson skull), **PvE Deaths** (silver skull), and **PvP Skirmishes** (amber pin, 120s per-enemy cooldown).

@@ -2,7 +2,7 @@
 ## Title: Vigilance
 ## Notes: RP-PvP Shockadin threat radar ([RUN] +6/skull, Twink Alert, Grudge Book rivals/truces + W-L score, World PvP Kill Log, Zone Enemy Traffic heatmap, World Map Death & PvP Pin/Bubble Overlay, Last Aggressor death prompt, Targeting-You warning, encounter memory) and Battleground matchup forecast for WoW: Forever.
 ## Author: Vaehl & Vane
-## Version: 0.6.0
+## Version: 0.7.0
 ## SavedVariables: VigilanceDB
 
 Vigilance.lua

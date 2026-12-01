@@ -1,6 +1,6 @@
 local ADDON_NAME, VG = ...
 
-VG.VERSION = "0.6.0"
+VG.VERSION = "0.7.0"
 
 -- =========================================================================
 -- SHOCKADIN MATCHUP TABLE (Tuned for Vaehl's Paladin)
@@ -253,6 +253,76 @@ local function initDB()
     if type(VigilanceDB.traffic) ~= "table" then VigilanceDB.traffic = {} end
     if type(VigilanceDB.mapEvents) ~= "table" then VigilanceDB.mapEvents = {} end
     if type(VigilanceDB.mapMode) ~= "string" then VigilanceDB.mapMode = "ALL" end
+    if VigilanceDB.showMinimap == nil then VigilanceDB.showMinimap = true end
+    if type(VigilanceDB.minimapAngle) ~= "number" then VigilanceDB.minimapAngle = 144 end
+    if type(VigilanceDB.pvpRecord) ~= "table" then VigilanceDB.pvpRecord = {} end
+    local pr = VigilanceDB.pvpRecord
+    if type(pr.world) ~= "table" then pr.world = {} end
+    if type(pr.world.kills) ~= "number" then pr.world.kills = 0 end
+    if type(pr.world.deaths) ~= "number" then pr.world.deaths = 0 end
+    if type(pr.world.deathLog) ~= "table" then pr.world.deathLog = {} end
+    if type(pr.bg) ~= "table" then pr.bg = {} end
+    if type(pr.bg.kills) ~= "number" then pr.bg.kills = 0 end
+    if type(pr.bg.hks) ~= "number" then pr.bg.hks = 0 end
+    if type(pr.bg.deaths) ~= "number" then pr.bg.deaths = 0 end
+    if type(pr.bg.matches) ~= "number" then pr.bg.matches = 0 end
+    if type(pr.bg.wins) ~= "number" then pr.bg.wins = 0 end
+    if type(pr.bg.losses) ~= "number" then pr.bg.losses = 0 end
+    if type(pr.bg.matchLog) ~= "table" then pr.bg.matchLog = {} end
+
+    -- One-time v0.7.0 backfill of historical World PvP kills & PVP_DEATH mapEvents
+    if not pr.backfilledV070 then
+        pr.backfilledV070 = true
+        if #VigilanceDB.kills > pr.world.kills then
+            pr.world.kills = #VigilanceDB.kills
+        end
+        if #pr.world.deathLog == 0 then
+            for _, ev in ipairs(VigilanceDB.mapEvents) do
+                if type(ev) == "table" and ev.kind == "PVP_DEATH" then
+                    table.insert(pr.world.deathLog, {
+                        t = ev.t or 0,
+                        killer = ev.name or "Enemy Player",
+                        guild = "",
+                        classLabel = ev.classLabel or "Unknown",
+                        level = (type(ev.level) == "number" and ev.level > 0) and ev.level or nil,
+                        isSkull = (ev.level == -1),
+                        zone = ev.zone or "Azeroth",
+                        subZone = "",
+                    })
+                end
+            end
+            if #pr.world.deathLog > pr.world.deaths then
+                pr.world.deaths = #pr.world.deathLog
+            end
+        end
+    end
+
+    -- One-time v0.7.1 cleanup of bogus 0/0/0 LOSS spam entries caused by GetActiveMatchWinner() returning 0 mid-match
+    if not pr.bgSpamCleanV071 then
+        pr.bgSpamCleanV071 = true
+        local cleaned = {}
+        local totKB, totHK, totD, totW, totL = 0, 0, 0, 0, 0
+        for _, m in ipairs(pr.bg.matchLog) do
+            if type(m) == "table" then
+                local hasStats = ((m.kb or 0) > 0 or (m.hk or 0) > 0 or (m.deaths or 0) > 0 or (m.dmg or 0) > 0 or (m.heal or 0) > 0)
+                if hasStats then
+                    table.insert(cleaned, m)
+                    totKB = totKB + (m.kb or 0)
+                    totHK = totHK + (m.hk or 0)
+                    totD  = totD  + (m.deaths or 0)
+                    if m.result == "WIN" then totW = totW + 1
+                    elseif m.result == "LOSS" then totL = totL + 1 end
+                end
+            end
+        end
+        pr.bg.matchLog = cleaned
+        pr.bg.matches = #cleaned
+        pr.bg.kills = totKB
+        pr.bg.hks = totHK
+        pr.bg.deaths = totD
+        pr.bg.wins = totW
+        pr.bg.losses = totL
+    end
     VG.db = VigilanceDB
 end
 
@@ -1360,6 +1430,9 @@ local function recordWorldPvPKill(info)
     while #kills > MAX_KILL_LOG do
         table.remove(kills, 1)
     end
+    if VG.db.pvpRecord and VG.db.pvpRecord.world then
+        VG.db.pvpRecord.world.kills = (VG.db.pvpRecord.world.kills or 0) + 1
+    end
     recordMapEvent("PVP_KILL", entry.victim, entry.classLabel, entry.isSkull and -1 or entry.level)
 
     -- Auto-increment W score if victim is a tagged RIVAL in Grudge Book
@@ -1377,6 +1450,69 @@ local function recordWorldPvPKill(info)
 
     if refreshBookFrame then refreshBookFrame() end
     return entry, true
+end
+
+local function formatKD(kills, deaths)
+    kills = tonumber(kills) or 0
+    deaths = tonumber(deaths) or 0
+    if deaths <= 0 then
+        return (kills > 0) and string.format("%.1f", kills) or "0.0"
+    end
+    return string.format("%.2f", kills / deaths)
+end
+
+local function recordWorldPvPDeath(aggressor)
+    if not VG.db or not VG.db.pvpRecord or not VG.db.pvpRecord.world then return end
+    if isInAnyInstance() then return end
+    local w = VG.db.pvpRecord.world
+    w.deaths = (w.deaths or 0) + 1
+    local entry = {
+        t          = time(),
+        killer     = (aggressor and aggressor.name) or "Enemy Player",
+        guild      = (aggressor and aggressor.guild) or "",
+        classLabel = (aggressor and aggressor.classLabel) or "Unknown",
+        level      = (aggressor and type(aggressor.level) == "number" and aggressor.level > 0) and aggressor.level or nil,
+        isSkull    = (aggressor and aggressor.isSkull) and true or false,
+        zone       = (aggressor and aggressor.zone and aggressor.zone ~= "") and aggressor.zone or getCurrentZone(),
+        subZone    = getCurrentSubZone(),
+        char       = getFullPlayerName("player") or safeCall(UnitName, "player") or "Player",
+    }
+    table.insert(w.deathLog, entry)
+    while #w.deathLog > 300 do
+        table.remove(w.deathLog, 1)
+    end
+    local kStr = entry.killer
+    print(string.format("|cfff87171[Vigilance]|r World PvP death logged (vs |cffffffff%s|r) · World K/D: |cff34d399%d|r-|cfff87171%d|r (%s)",
+        kStr, w.kills or 0, w.deaths or 0, formatKD(w.kills, w.deaths)))
+    if refreshBookFrame then refreshBookFrame() end
+end
+
+local function resolveWorldPvPKiller()
+    local now = time()
+    if lastAggressor and (now - (lastAggressor.t or 0)) <= 30 then
+        return lastAggressor
+    end
+    local best, bestT = nil, -1
+    for _, e in pairs(engaged) do
+        if type(e) == "table" and (now - (e.seenAliveAt or 0)) <= 25 then
+            if (e.wasTargetingYou or e.wasTarget or e.inCombat) and (e.seenAliveAt or 0) > bestT then
+                best, bestT = e, e.seenAliveAt or 0
+            end
+        end
+    end
+    if best then
+        return {
+            name = best.name,
+            guild = best.guild,
+            level = best.level,
+            isSkull = best.isSkull,
+            classLabel = best.classLabel,
+            tier = best.tier,
+            zone = getCurrentZone(),
+            t = best.seenAliveAt or now,
+        }
+    end
+    return nil
 end
 
 local function findBestEnemyMeta(rawName)
@@ -1729,15 +1865,16 @@ local function sweepVisibleNameplates()
 end
 
 -- =========================================================================
--- 2. GRUDGE BOOK, KILL LOG, TRAFFIC & ENCOUNTER HISTORY (/vig book)
+-- 2. GRUDGE BOOK, KILL LOG, BG LOG, TRAFFIC & ENCOUNTER HISTORY (/vig book)
 -- =========================================================================
 local bookFrame = nil
-local bookTab = "GRUDGES" -- GRUDGES | KILLS | TRAFFIC | HISTORY
+local bookTab = "GRUDGES" -- GRUDGES | KILLS | BGLOG | TRAFFIC | HISTORY
+local killSubTab = "KILLS" -- KILLS | DEATHS
 
 local function buildBookFrame()
     if bookFrame then return bookFrame end
     local f = CreateFrame("Frame", "VigilanceBookFrame", UIParent, "BackdropTemplate")
-    f:SetSize(524, 356)
+    f:SetSize(548, 392)
     f:SetPoint("CENTER", UIParent, "CENTER", 0, 20)
     f:SetFrameStrata("HIGH")
     f:SetToplevel(true)
@@ -1760,33 +1897,40 @@ local function buildBookFrame()
     title:SetPoint("LEFT", 10, 0)
     title:SetFont(STANDARD_TEXT_FONT, 11, "OUTLINE")
     title:SetTextColor(COLORS.cyan[1], COLORS.cyan[2], COLORS.cyan[3], 1)
-    title:SetText("VIGILANCE  |cff64748b// GRUDGE BOOK & WORLD PVP LOG|r")
+    title:SetText("VIGILANCE  |cff64748b// GRUDGE BOOK & PVP RECORD|r")
 
     local closeBtn = makeButton(hdr, "×", 20, 18, function() f:Hide() end)
     closeBtn:SetPoint("RIGHT", -5, 0)
 
-    local tabGrudges = makeButton(f, "RIVALS & TRUCES", 106, 20, function()
+    local tabGrudges = makeButton(f, "RIVALS", 72, 20, function()
         bookTab = "GRUDGES"
         refreshBookFrame()
     end)
-    tabGrudges:SetPoint("TOPLEFT", 10, -36)
+    tabGrudges:SetPoint("TOPLEFT", 10, -35)
     f._tabGrudges = tabGrudges
 
-    local tabKills = makeButton(f, "KILL LOG", 82, 20, function()
+    local tabKills = makeButton(f, "WORLD PVP", 90, 20, function()
         bookTab = "KILLS"
         refreshBookFrame()
     end)
     tabKills:SetPoint("LEFT", tabGrudges, "RIGHT", 4, 0)
     f._tabKills = tabKills
 
-    local tabTraffic = makeButton(f, "TRAFFIC", 64, 20, function()
+    local tabBG = makeButton(f, "BG LOG", 74, 20, function()
+        bookTab = "BGLOG"
+        refreshBookFrame()
+    end)
+    tabBG:SetPoint("LEFT", tabKills, "RIGHT", 4, 0)
+    f._tabBG = tabBG
+
+    local tabTraffic = makeButton(f, "TRAFFIC", 62, 20, function()
         bookTab = "TRAFFIC"
         refreshBookFrame()
     end)
-    tabTraffic:SetPoint("LEFT", tabKills, "RIGHT", 4, 0)
+    tabTraffic:SetPoint("LEFT", tabBG, "RIGHT", 4, 0)
     f._tabTraffic = tabTraffic
 
-    local tabHist = makeButton(f, "ENCOUNTER LOG", 96, 20, function()
+    local tabHist = makeButton(f, "ENCOUNTERS", 82, 20, function()
         bookTab = "HISTORY"
         refreshBookFrame()
     end)
@@ -1794,18 +1938,67 @@ local function buildBookFrame()
     f._tabHist = tabHist
 
     local helpLbl = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    helpLbl:SetPoint("RIGHT", f, "TOPRIGHT", -10, -46)
+    helpLbl:SetPoint("RIGHT", f, "TOPRIGHT", -10, -45)
     helpLbl:SetFont(STANDARD_TEXT_FONT, 9, "")
     helpLbl:SetTextColor(COLORS.muted[1], COLORS.muted[2], COLORS.muted[3], 1)
     helpLbl:SetText("/vig rival <note>")
     f._helpLbl = helpLbl
 
+    local killSubBtn = makeButton(f, "DEATHS (0)", 78, 18, function()
+        killSubTab = (killSubTab == "KILLS") and "DEATHS" or "KILLS"
+        refreshBookFrame()
+    end)
+    killSubBtn:SetPoint("RIGHT", f, "TOPRIGHT", -10, -45)
+    killSubBtn._label:SetFont(STANDARD_TEXT_FONT, 8, "")
+    killSubBtn:Hide()
+    f._killSubBtn = killSubBtn
+
+    -- Persistent Separated World PvP vs. Battlegrounds K/D Record Strip
+    local recBar = CreateFrame("Frame", nil, f, "BackdropTemplate")
+    recBar:SetHeight(24)
+    recBar:SetPoint("TOPLEFT", 10, -60)
+    recBar:SetPoint("TOPRIGHT", -10, -60)
+    recBar:EnableMouse(true)
+    styleBox(recBar, COLORS.panel, COLORS.border)
+
+    local recWorld = recBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    recWorld:SetPoint("LEFT", 8, 0)
+    recWorld:SetFont(STANDARD_TEXT_FONT, 9, "OUTLINE")
+    recBar._world = recWorld
+
+    local recBG = recBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    recBG:SetPoint("RIGHT", -8, 0)
+    recBG:SetFont(STANDARD_TEXT_FONT, 9, "OUTLINE")
+    recBar._bg = recBG
+
+    recBar:SetScript("OnEnter", function(self)
+        if not VG.db or not VG.db.pvpRecord then return end
+        local w = VG.db.pvpRecord.world or {}
+        local b = VG.db.pvpRecord.bg or {}
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:AddLine("Vigilance — Separated PvP Record", 0.22, 0.74, 0.97)
+        GameTooltip:AddDoubleLine("World PvP (Open World):",
+            string.format("%d Kills - %d Deaths (%s K/D)", w.kills or 0, w.deaths or 0, formatKD(w.kills, w.deaths)),
+            0.85, 0.90, 0.95, 0.20, 0.83, 0.60)
+        GameTooltip:AddDoubleLine("Battlegrounds (KB / HK - D):",
+            string.format("%d KB · %d HK · %d Deaths (%s K/D)", b.kills or 0, b.hks or 0, b.deaths or 0, formatKD(b.kills, b.deaths)),
+            0.85, 0.90, 0.95, 0.96, 0.62, 0.04)
+        GameTooltip:AddDoubleLine("Battleground W-L:",
+            string.format("%dW - %dL (%d matches)", b.wins or 0, b.losses or 0, b.matches or 0),
+            0.75, 0.82, 0.90, 0.89, 0.92, 0.96)
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine("PvE deaths never count toward your World PvP death total.", 0.55, 0.65, 0.75, true)
+        GameTooltip:Show()
+    end)
+    recBar:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    f._recBar = recBar
+
     local sf = CreateFrame("ScrollFrame", nil, f, "UIPanelScrollFrameTemplate")
-    sf:SetPoint("TOPLEFT", 10, -64)
+    sf:SetPoint("TOPLEFT", 10, -89)
     sf:SetPoint("BOTTOMRIGHT", -28, 10)
     if sf.SetClipsChildren then sf:SetClipsChildren(true) end
     local content = CreateFrame("Frame", nil, sf)
-    content:SetSize(480, 1)
+    content:SetSize(504, 1)
     sf:SetScrollChild(content)
     f._content = content
     f._rows = {}
@@ -1825,11 +2018,44 @@ refreshBookFrame = function()
     if not bookFrame or not bookFrame:IsShown() or not VG.db then return end
     local f = bookFrame
     local killList = (type(VG.db.kills) == "table") and VG.db.kills or {}
+    local pr = VG.db.pvpRecord or {}
+    local wRec = pr.world or { kills = 0, deaths = 0, deathLog = {} }
+    local bRec = pr.bg or { kills = 0, hks = 0, deaths = 0, matches = 0, wins = 0, losses = 0, matchLog = {} }
+    local deathList = (type(wRec.deathLog) == "table") and wRec.deathLog or {}
+    local bgLog = (type(bRec.matchLog) == "table") and bRec.matchLog or {}
+
     f._tabGrudges:SetActive(bookTab == "GRUDGES")
     f._tabKills:SetActive(bookTab == "KILLS")
+    if f._tabBG then
+        f._tabBG:SetActive(bookTab == "BGLOG")
+        f._tabBG._label:SetText(#bgLog > 0 and string.format("BG LOG (%d)", #bgLog) or "BG LOG")
+    end
     if f._tabTraffic then f._tabTraffic:SetActive(bookTab == "TRAFFIC") end
     f._tabHist:SetActive(bookTab == "HISTORY")
-    f._tabKills._label:SetText(#killList > 0 and string.format("KILL LOG (%d)", #killList) or "KILL LOG")
+    f._tabKills._label:SetText(string.format("WORLD (%d/%d)", wRec.kills or 0, wRec.deaths or 0))
+
+    if f._recBar then
+        f._recBar._world:SetText(string.format("|cff38bdf8WORLD:|r |cff34d399%dK|r - |cfff87171%dD|r |cff94a3b8(%s K/D)|r",
+            wRec.kills or 0, wRec.deaths or 0, formatKD(wRec.kills, wRec.deaths)))
+        local wlStr = ((bRec.wins or 0) > 0 or (bRec.losses or 0) > 0)
+            and string.format(" · %dW-%dL", bRec.wins or 0, bRec.losses or 0) or ""
+        f._recBar._bg:SetText(string.format("|cfff59e0bBG:|r |cff34d399%dKB|r |cff94a3b8(%dHK)|r - |cfff87171%dD|r |cff94a3b8(%s%s)|r",
+            bRec.kills or 0, bRec.hks or 0, bRec.deaths or 0, formatKD(bRec.kills, bRec.deaths), wlStr))
+    end
+
+    if f._killSubBtn then
+        f._killSubBtn:SetShown(bookTab == "KILLS")
+        if bookTab == "KILLS" then
+            if killSubTab == "DEATHS" then
+                f._killSubBtn._label:SetText(string.format("KILLS (%d)", #killList))
+                f._killSubBtn:SetActive(true)
+            else
+                f._killSubBtn._label:SetText(string.format("DEATHS (%d)", #deathList))
+                f._killSubBtn:SetActive(false)
+            end
+        end
+    end
+    f._helpLbl:SetShown(bookTab ~= "KILLS")
 
     for _, r in ipairs(f._rows) do r:Hide() end
     local items = {}
@@ -1868,39 +2094,56 @@ refreshBookFrame = function()
             return (a.ts or 0) > (b.ts or 0)
         end)
     elseif bookTab == "KILLS" then
-        local relSum, relN, punchUp = 0, 0, 0
-        for idx = #killList, 1, -1 do
-            local krec = killList[idx]
-            if type(krec) == "table" then
-                if type(krec.relLevel) == "number" then
-                    relSum = relSum + krec.relLevel
-                    relN = relN + 1
-                    if krec.relLevel > 0 then punchUp = punchUp + 1 end
-                elseif krec.isSkull then
-                    punchUp = punchUp + 1
+        if killSubTab == "DEATHS" then
+            for idx = #deathList, 1, -1 do
+                local drec = deathList[idx]
+                if type(drec) == "table" then
+                    local tag = getStanding(drec.killer, drec.guild)
+                    table.insert(items, {
+                        kind = "WDEATH",
+                        deathIdx = idx,
+                        rec = drec,
+                        name = drec.killer or "Enemy Player",
+                        tag = tag,
+                        ts = drec.t or 0,
+                    })
                 end
-                local tag = getStanding(krec.victim, krec.guild)
+            end
+        else
+            for idx = #killList, 1, -1 do
+                local krec = killList[idx]
+                if type(krec) == "table" then
+                    local tag = getStanding(krec.victim, krec.guild)
+                    table.insert(items, {
+                        kind = "KILL",
+                        killIdx = idx,
+                        rec = krec,
+                        name = krec.victim or "Enemy",
+                        tag = tag,
+                        ts = krec.t or 0,
+                    })
+                end
+            end
+        end
+    elseif bookTab == "BGLOG" then
+        for idx = #bgLog, 1, -1 do
+            local mrec = bgLog[idx]
+            if type(mrec) == "table" then
                 table.insert(items, {
-                    kind = "KILL",
-                    killIdx = idx,
-                    rec = krec,
-                    name = krec.victim or "Enemy",
-                    tag = tag,
-                    ts = krec.t or 0,
+                    kind = "BGMATCH",
+                    bgIdx = idx,
+                    rec = mrec,
+                    name = mrec.bgName or "Battleground",
+                    ts = mrec.updatedAt or mrec.t or 0,
                 })
             end
         end
-        if relN > 0 then
-            f._helpLbl:SetText(string.format("Avg Rel: %+.1f · Punch: %d", relSum / relN, punchUp))
-        else
-            f._helpLbl:SetText("/vig kill [note]")
-        end
+        f._helpLbl:SetText(string.format("%d matches · %dW-%dL", bRec.matches or 0, bRec.wins or 0, bRec.losses or 0))
     elseif bookTab == "TRAFFIC" then
         local zlist = getCombinedTrafficZones()
-        local totM, totE = 0, 0
+        local totM = 0
         for _, z in ipairs(zlist) do
             totM = totM + (z.totalMins or 0)
-            totE = totE + (z.totalEnemies or 0)
             table.insert(items, { kind = "TRAFFIC", rec = z, name = z.zone })
         end
         f._helpLbl:SetText(string.format("%d zones · %.1fh", #zlist, totM / 60))
@@ -1931,7 +2174,13 @@ refreshBookFrame = function()
         if bookTab == "GRUDGES" then
             f._empty:SetText("No Rivals or Truces yet.\nTarget an enemy and run /vig rival <note> or Right-Click them on the HUD.")
         elseif bookTab == "KILLS" then
-            f._empty:SetText("No World PvP kills logged yet.\nAuto-records kills (level, class, zone, relative lvl) — or use /vig kill [note].")
+            if killSubTab == "DEATHS" then
+                f._empty:SetText("No World PvP deaths logged yet.\nOnly PvP deaths attributed to an enemy player are counted (never PvE).")
+            else
+                f._empty:SetText("No World PvP kills logged yet.\nAuto-records kills (level, class, zone, relative lvl) — or use /vig kill [note].")
+            end
+        elseif bookTab == "BGLOG" then
+            f._empty:SetText("No Battleground matches logged yet.\nQueue up for WSG / AB / AV — Vigilance tracks KB, HK, Deaths & W-L automatically.")
         elseif bookTab == "TRAFFIC" then
             f._empty:SetText("No enemy traffic logged yet.\nRoam open-world zones — logs minutes & enemy sightings/hr by hour of day.")
         else
@@ -1949,7 +2198,7 @@ refreshBookFrame = function()
         local r = f._rows[i]
         if not r then
             r = CreateFrame("Frame", nil, f._content, "BackdropTemplate")
-            r:SetSize(480, rowH)
+            r:SetSize(504, rowH)
             r:EnableMouse(true)
             r._top = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
             r._top:SetPoint("TOPLEFT", 8, -5)
@@ -1982,7 +2231,9 @@ refreshBookFrame = function()
         local isRival = (it.tag == "RIVAL")
         local isTruce = (it.tag == "TRUCE")
         local bc = isRival and COLORS.gold or (isTruce and COLORS.cyan or COLORS.border)
-        if bookTab == "KILLS" and it.rec then
+        if bookTab == "KILLS" and it.kind == "WDEATH" then
+            bc = COLORS.crimson
+        elseif bookTab == "KILLS" and it.rec then
             local rel = it.rec.relLevel
             if it.rec.isSkull or (type(rel) == "number" and rel >= 2) then
                 bc = COLORS.gold
@@ -1990,6 +2241,14 @@ refreshBookFrame = function()
                 bc = COLORS.emerald
             else
                 bc = COLORS.border
+            end
+        elseif bookTab == "BGLOG" and it.rec then
+            if it.rec.result == "WIN" then
+                bc = COLORS.emerald
+            elseif it.rec.result == "LOSS" then
+                bc = COLORS.crimson
+            else
+                bc = COLORS.amber
             end
         elseif bookTab == "TRAFFIC" and it.rec then
             if it.rec.zone == curZoneNow then
@@ -2053,6 +2312,74 @@ refreshBookFrame = function()
                 renderThreats()
                 refreshBookFrame()
             end)
+        elseif bookTab == "KILLS" and it.kind == "WDEATH" and it.rec then
+            r._win:Hide()
+            r._loss:Hide()
+            local dr = it.rec
+            local lvlStr = dr.isSkull and "??" or (dr.level and ("L" .. tostring(dr.level)) or "?")
+            local rivalTag = isRival and " |cffffd700[RIVAL]|r" or ""
+            r._top:SetText(string.format("|cfff87171[DEATH]|r vs %s  |cff94a3b8(%s %s)|r%s",
+                dr.killer or "Enemy Player", lvlStr, dr.classLabel or "?", rivalTag))
+            local locStr = (dr.subZone and dr.subZone ~= "" and dr.subZone ~= dr.zone)
+                and (tostring(dr.zone or "Azeroth") .. " — " .. dr.subZone) or tostring(dr.zone or "Azeroth")
+            r._bot:SetText(string.format("%s · %s", locStr, formatAgo(dr.t)))
+            r._act:Show()
+            r._act._label:SetText(isRival and "Clear" or "Rival")
+            r._act:SetScript("OnClick", function()
+                if isRival then
+                    setPlayerGrudge(dr.killer, nil)
+                else
+                    setPlayerGrudge(dr.killer, "RIVAL", "Killed me in " .. tostring(dr.zone or "World"), dr.classLabel, dr.guild)
+                end
+                renderThreats()
+                refreshBookFrame()
+            end)
+            r._del:Show()
+            r._del:SetScript("OnClick", function()
+                if VG.db.pvpRecord and VG.db.pvpRecord.world and VG.db.pvpRecord.world.deathLog then
+                    table.remove(VG.db.pvpRecord.world.deathLog, it.deathIdx)
+                    VG.db.pvpRecord.world.deaths = math.max(0, (VG.db.pvpRecord.world.deaths or 1) - 1)
+                end
+                refreshBookFrame()
+            end)
+        elseif bookTab == "BGLOG" and it.rec then
+            r._win:Hide()
+            r._loss:Hide()
+            r._act:Hide()
+            local mr = it.rec
+            local resTag = (mr.result == "WIN") and "|cff34d399[WIN]|r"
+                or ((mr.result == "LOSS") and "|cfff87171[LOSS]|r" or "|cfff59e0b[LIVE]|r")
+            local kb, hk, dd = mr.kb or 0, mr.hk or 0, mr.deaths or 0
+            r._top:SetText(string.format("%s %s  |cff34d399%d KB|r · |cff38bdf8%d HK|r · |cfff87171%d D|r  |cff94a3b8(%s K/D)|r",
+                resTag, mr.bgName or "Battleground", kb, hk, dd, formatKD(kb, dd)))
+            local dmgStr = (mr.dmg and mr.dmg > 0) and ("Dmg " .. formatHP(mr.dmg)) or ""
+            local healStr = (mr.heal and mr.heal > 0) and ("Heal " .. formatHP(mr.heal)) or ""
+            local statsSep = (dmgStr ~= "" and healStr ~= "") and " · " or ""
+            local extra = (dmgStr ~= "" or healStr ~= "") and (dmgStr .. statsSep .. healStr .. " · ") or ""
+            r._bot:SetText(string.format("%s%s · %s", extra, mr.char or "Player", formatAgo(mr.updatedAt or mr.t)))
+            r._del:Show()
+            r._del:SetScript("OnClick", function()
+                if VG.db.pvpRecord and VG.db.pvpRecord.bg and VG.db.pvpRecord.bg.matchLog then
+                    table.remove(VG.db.pvpRecord.bg.matchLog, it.bgIdx)
+                end
+                refreshBookFrame()
+            end)
+            r:SetScript("OnEnter", function(self)
+                GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                GameTooltip:AddLine(tostring(mr.bgName or "Battleground") .. " (" .. tostring(mr.result or "LIVE") .. ")", 0.22, 0.74, 0.97)
+                GameTooltip:AddDoubleLine("Killing Blows:", tostring(kb), 0.75, 0.82, 0.90, 0.20, 0.83, 0.60)
+                GameTooltip:AddDoubleLine("Honorable Kills:", tostring(hk), 0.75, 0.82, 0.90, 0.22, 0.74, 0.97)
+                GameTooltip:AddDoubleLine("Deaths:", tostring(dd), 0.75, 0.82, 0.90, 0.96, 0.36, 0.36)
+                GameTooltip:AddDoubleLine("Match K/D:", formatKD(kb, dd), 0.75, 0.82, 0.90, 1, 0.84, 0)
+                if mr.dmg and mr.dmg > 0 then
+                    GameTooltip:AddDoubleLine("Damage Done:", formatHP(mr.dmg), 0.75, 0.82, 0.90, 0.89, 0.92, 0.96)
+                end
+                if mr.heal and mr.heal > 0 then
+                    GameTooltip:AddDoubleLine("Healing Done:", formatHP(mr.heal), 0.75, 0.82, 0.90, 0.20, 0.83, 0.60)
+                end
+                GameTooltip:Show()
+            end)
+            r:SetScript("OnLeave", function() GameTooltip:Hide() end)
         elseif bookTab == "KILLS" and it.rec then
             r._win:Hide()
             r._loss:Hide()
@@ -2207,6 +2534,10 @@ function VG.ToggleBook()
     if f:IsShown() then
         f:Hide()
     else
+        if isInBattleground() then
+            if RequestBattlefieldScoreData then pcall(RequestBattlefieldScoreData) end
+            if VG.RefreshBGForecast then VG.RefreshBGForecast() end
+        end
         f:Show()
         refreshBookFrame()
     end
@@ -2432,6 +2763,278 @@ local function readEnemyBGRoster()
     return enemies
 end
 
+-- =========================================================================
+-- BATTLEGROUND K/D & MATCH LOG (Exact Delta Sync from Live BG Scoreboard)
+-- =========================================================================
+local activeBGMatch = nil
+
+local function safeNum(v)
+    if v == nil or isSecret(v) then return 0 end
+    local ok, n = pcall(tonumber, v)
+    return (ok and type(n) == "number") and n or 0
+end
+
+local function getLifetimeHKs()
+    if type(GetPVPLifetimeStats) ~= "function" then return nil end
+    local hk = safeCall(GetPVPLifetimeStats)
+    return (type(hk) == "number" and hk >= 0) and hk or nil
+end
+
+local function getStatNumber(statID)
+    if type(GetStatistic) ~= "function" then return nil end
+    local raw = safeCall(GetStatistic, statID)
+    if type(raw) == "number" then return raw end
+    if type(raw) == "string" then
+        local cleaned = raw:gsub(",", ""):gsub("%s+", "")
+        local n = tonumber(cleaned)
+        if type(n) == "number" and n >= 0 then return n end
+    end
+    return nil
+end
+
+local function getCareerKillingBlows()
+    -- 1491 = Battleground Killing Blows, 1487 = Total Killing Blows
+    return getStatNumber(1491) or getStatNumber(1487)
+end
+
+local function readMyBGScore()
+    local myFull = normKey(getFullPlayerName("player") or "")
+    local myShort = normKey(safeCall(UnitName, "player") or "")
+    local myGuid = safeCall(UnitGUID, "player")
+    local best = nil
+
+    local function mergeScore(kb, hk, deaths, dmg, heal)
+        if not best then
+            best = { kb = 0, hk = 0, deaths = 0, dmg = 0, heal = 0 }
+        end
+        best.kb = math.max(best.kb, safeNum(kb))
+        best.hk = math.max(best.hk, safeNum(hk))
+        best.deaths = math.max(best.deaths, safeNum(deaths))
+        best.dmg = math.max(best.dmg, safeNum(dmg))
+        best.heal = math.max(best.heal, safeNum(heal))
+    end
+
+    -- Source 1: Retail 10.0+ / 12.x direct GUID lookup
+    if myGuid and C_PvP and C_PvP.GetScoreInfoByPlayerGuid then
+        local ok, info = pcall(C_PvP.GetScoreInfoByPlayerGuid, myGuid)
+        if ok and type(info) == "table" then
+            mergeScore(info.killingBlows, info.honorableKills, info.deaths, info.damageDone, info.healingDone)
+        end
+    end
+
+    -- Source 2 & 3: Scoreboard index scan (checks BOTH C_PvP.GetScoreInfo and legacy GetBattlefieldScore)
+    local n = (GetNumBattlefieldScores and safeCall(GetNumBattlefieldScores)) or 0
+    if type(n) == "number" and n > 0 then
+        for i = 1, n do
+            if C_PvP and C_PvP.GetScoreInfo then
+                local ok, info = pcall(C_PvP.GetScoreInfo, i)
+                if ok and type(info) == "table" then
+                    local guid = info.guid
+                    local name = info.name
+                    local matched = false
+                    if guid and (not isSecret(guid)) and myGuid and guid == myGuid then
+                        matched = true
+                    elseif name and (not isSecret(name)) then
+                        local cleaned = normKey(tostring(name):gsub("%s*%-%s*[^%s]+$", ""))
+                        if cleaned ~= "" and (cleaned == myFull or cleaned == myShort) then
+                            matched = true
+                        end
+                    end
+                    if matched then
+                        mergeScore(info.killingBlows, info.honorableKills, info.deaths, info.damageDone, info.healingDone)
+                    end
+                end
+            end
+            if GetBattlefieldScore then
+                local ok, bName, bKB, bHK, bDeaths, _, _, _, _, _, bDmg, bHeal = pcall(GetBattlefieldScore, i)
+                if ok and bName and (not isSecret(bName)) then
+                    local cleaned = normKey(tostring(bName):gsub("%s*%-%s*[^%s]+$", ""))
+                    if cleaned ~= "" and (cleaned == myFull or cleaned == myShort) then
+                        mergeScore(bKB, bHK, bDeaths, bDmg, bHeal)
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function isBGMatchComplete()
+    if C_PvP and C_PvP.IsMatchComplete then
+        local done = safeCall(C_PvP.IsMatchComplete)
+        if done ~= nil then return done == true end
+    end
+    if C_PvP and C_PvP.GetActiveMatchState and Enum and Enum.PvPMatchState then
+        local st = safeCall(C_PvP.GetActiveMatchState)
+        if st ~= nil then
+            return st == Enum.PvPMatchState.Complete or st == Enum.PvPMatchState.PostRound
+        end
+    end
+    if GetBattlefieldWinner then
+        local w = safeCall(GetBattlefieldWinner)
+        return (w == 0 or w == 1)
+    end
+    return false
+end
+
+local function getBGWinnerFaction()
+    if not isBGMatchComplete() then return nil end
+    if C_PvP and C_PvP.GetActiveMatchWinner then
+        local w = safeCall(C_PvP.GetActiveMatchWinner)
+        if w == 0 or w == 1 then return w end
+    end
+    if GetBattlefieldWinner then
+        local w = safeCall(GetBattlefieldWinner)
+        if w == 0 or w == 1 then return w end
+    end
+    return nil
+end
+
+local function ensureActiveBGMatch()
+    if not isInBattleground() or not VG.db or not VG.db.pvpRecord or not VG.db.pvpRecord.bg then
+        return nil
+    end
+    local bg = VG.db.pvpRecord.bg
+    local log = bg.matchLog
+    local bgName = getCurrentZone()
+    local now = time()
+
+    if activeBGMatch and activeBGMatch.bgName == bgName then
+        return activeBGMatch
+    end
+
+    -- Resume live match across mid-BG /reload if same BG within 40 min
+    if #log > 0 then
+        local last = log[#log]
+        if type(last) == "table" and last.result == "LIVE" and last.bgName == bgName
+            and (now - (last.updatedAt or last.t or 0)) <= 2400 then
+            activeBGMatch = last
+            return activeBGMatch
+        end
+    end
+
+    local myName = getFullPlayerName("player") or safeCall(UnitName, "player") or "Player"
+    local mrec = {
+        id = string.format("%s:%d", normKey(bgName), now),
+        t = now,
+        updatedAt = now,
+        bgName = bgName,
+        kb = 0,
+        hk = 0,
+        deaths = 0,
+        eventDeaths = 0,
+        dmg = 0,
+        heal = 0,
+        startLifetimeHK = getLifetimeHKs(),
+        startStatKB = getCareerKillingBlows(),
+        result = "LIVE",
+        char = myName,
+    }
+    table.insert(log, mrec)
+    while #log > 200 do
+        table.remove(log, 1)
+    end
+    bg.matches = (bg.matches or 0) + 1
+    activeBGMatch = mrec
+    return activeBGMatch
+end
+
+local bgSyncInProgress = false
+local function syncBattlegroundRecord(skipBookRefresh)
+    if bgSyncInProgress then return activeBGMatch end
+    if not isInBattleground() or not VG.db or not VG.db.pvpRecord or not VG.db.pvpRecord.bg then
+        return nil
+    end
+    bgSyncInProgress = true
+
+    local m = ensureActiveBGMatch()
+    if not m then
+        bgSyncInProgress = false
+        return nil
+    end
+
+    local bg = VG.db.pvpRecord.bg
+    local score = readMyBGScore() or { kb = 0, hk = 0, deaths = 0, dmg = 0, heal = 0 }
+    local now = time()
+
+    -- Fuse scoreboard values with non-secret career deltas + PLAYER_DEAD counter
+    local curHK = getLifetimeHKs()
+    local deltaLifeHK = 0
+    if curHK then
+        if m.startLifetimeHK == nil then m.startLifetimeHK = curHK end
+        deltaLifeHK = math.max(0, curHK - m.startLifetimeHK)
+    end
+    local curStatKB = getCareerKillingBlows()
+    local deltaStatKB = 0
+    if curStatKB then
+        if m.startStatKB == nil then m.startStatKB = curStatKB end
+        deltaStatKB = math.max(0, curStatKB - m.startStatKB)
+    end
+
+    local effKB = math.max(m.kb or 0, score.kb or 0, deltaStatKB)
+    local effHK = math.max(m.hk or 0, score.hk or 0, deltaLifeHK)
+    local effD  = math.max(m.deaths or 0, score.deaths or 0, m.eventDeaths or 0)
+    local effDmg = math.max(m.dmg or 0, score.dmg or 0)
+    local effHeal = math.max(m.heal or 0, score.heal or 0)
+
+    local dKB = math.max(0, effKB - (m.kb or 0))
+    local dHK = math.max(0, effHK - (m.hk or 0))
+    local dD  = math.max(0, effD - (m.deaths or 0))
+
+    if dKB > 0 then bg.kills = (bg.kills or 0) + dKB end
+    if dHK > 0 then bg.hks = (bg.hks or 0) + dHK end
+    if dD > 0 then bg.deaths = (bg.deaths or 0) + dD end
+
+    m.kb = effKB
+    m.hk = effHK
+    m.deaths = effD
+    m.dmg = effDmg
+    m.heal = effHeal
+    m.updatedAt = now
+
+    if m.result == "LIVE" and isBGMatchComplete() then
+        local winner = getBGWinnerFaction()
+        if winner == 0 or winner == 1 then
+            local myFactionStr = safeCall(UnitFactionGroup, "player") or "Alliance"
+            local myFactionID = (myFactionStr == "Alliance") and 1 or 0
+            if winner == myFactionID then
+                m.result = "WIN"
+                bg.wins = (bg.wins or 0) + 1
+            else
+                m.result = "LOSS"
+                bg.losses = (bg.losses or 0) + 1
+            end
+            local resCol = (m.result == "WIN") and "|cff34d399WIN|r" or "|cfff87171LOSS|r"
+            print(string.format("|cff38bdf8[Vigilance]|r BG Complete (%s · %s): |cff34d399%d KB|r · %d HK · |cfff87171%d D|r (%s K/D)",
+                m.bgName or "Battleground", resCol, m.kb, m.hk, m.deaths, formatKD(m.kb, m.deaths)))
+        end
+    end
+
+    bgSyncInProgress = false
+    if (not skipBookRefresh) and refreshBookFrame then refreshBookFrame() end
+    return m
+end
+
+local function hookBGScoreboardFrames()
+    local targets = { _G.PVPMatchScoreboard, _G.PVPMatchResults, _G.WorldStateScoreFrame }
+    for _, fr in ipairs(targets) do
+        if fr and not fr._vigBGWatcher then
+            local w = CreateFrame("Frame", nil, fr)
+            w:SetSize(1, 1)
+            w:SetPoint("TOPLEFT", fr, "TOPLEFT", 0, 0)
+            w:Show()
+            w:SetScript("OnShow", function()
+                if isInBattleground() then
+                    if RequestBattlefieldScoreData then pcall(RequestBattlefieldScoreData) end
+                    syncBattlegroundRecord()
+                    C_Timer.After(0.4, VG.RefreshBGForecast)
+                end
+            end)
+            fr._vigBGWatcher = w
+        end
+    end
+end
+
 local function summarizeAndRenderBG(enemies, isPreview)
     local f = buildBGFrame()
     local byTier = { MEAN = {}, SLOG = {}, GOOD = {} }
@@ -2505,7 +3108,12 @@ local function summarizeAndRenderBG(enemies, isPreview)
 
     f._line1:SetText("|cfff87171Mean:|r " .. fmtTierClasses(byTier.MEAN))
     f._line2:SetText("|cff34d399Good:|r " .. fmtTierClasses(byTier.GOOD) .. "   |cfff59e0bSlog:|r " .. fmtTierClasses(byTier.SLOG))
-    f._footer:SetText(string.format("Enemy team: %d scanned · Hover for roster · Shift-Drag", total))
+    if (not isPreview) and activeBGMatch then
+        f._footer:SetText(string.format("You: |cff34d399%d KB|r · %d HK · |cfff87171%d D|r  |cff64748b(%d foes · Hover)|r",
+            activeBGMatch.kb or 0, activeBGMatch.hk or 0, activeBGMatch.deaths or 0, total))
+    else
+        f._footer:SetText(string.format("Enemy team: %d scanned · Hover for roster · Shift-Drag", total))
+    end
     f:Show()
 end
 
@@ -2514,8 +3122,111 @@ function VG.RefreshBGForecast()
         if bgFrame and (not previewActive) then bgFrame:Hide() end
         return
     end
+    syncBattlegroundRecord()
     local enemies = readEnemyBGRoster()
     summarizeAndRenderBG(enemies, false)
+end
+
+-- =========================================================================
+-- 5. MINIMAP RING BUTTON ("VIG" UNDERNEATH "AM" — OPENS [BOOK])
+-- =========================================================================
+local minimapBtn = nil
+
+local function positionMinimapBtn(btn, angleDeg)
+    if not btn or not Minimap then return end
+    local rad = math.rad(angleDeg or 144)
+    local r = ((Minimap:GetWidth() or 140) * 0.5) + 6
+    local x = math.cos(rad) * r
+    local y = math.sin(rad) * r
+    btn:ClearAllPoints()
+    btn:SetPoint("CENTER", Minimap, "CENTER", x, y)
+end
+
+local function ensureMinimapButton()
+    if not Minimap then return end
+    if not minimapBtn then
+        local b = CreateFrame("Button", "VigilanceMinimapBtn", Minimap, "BackdropTemplate")
+        b:SetSize(28, 28)
+        b:SetFrameStrata("MEDIUM")
+        b:SetFrameLevel(8)
+        b:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+        b:RegisterForDrag("LeftButton")
+        styleBox(b, { 0.05, 0.07, 0.11, 0.96 }, COLORS.crimson)
+
+        local lbl = b:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        lbl:SetPoint("CENTER", 0, 0)
+        lbl:SetFont(STANDARD_TEXT_FONT, 9, "OUTLINE")
+        lbl:SetTextColor(COLORS.crimson[1], COLORS.crimson[2], COLORS.crimson[3], 1)
+        lbl:SetText("VIG")
+        b._label = lbl
+
+        b:SetScript("OnClick", function(_, button)
+            if button == "RightButton" then
+                bookTab = isInBattleground() and "BGLOG" or "KILLS"
+                local f = buildBookFrame()
+                f:Show()
+                refreshBookFrame()
+            else
+                VG.ToggleBook()
+            end
+        end)
+
+        b:SetScript("OnDragStart", function(self)
+            self._dragging = true
+            self:SetScript("OnUpdate", function()
+                local mx, my = Minimap:GetCenter()
+                local cx, cy = GetCursorPosition()
+                local scale = Minimap:GetEffectiveScale() or 1
+                cx, cy = cx / scale, cy / scale
+                local deg = math.deg(math.atan2(cy - my, cx - mx))
+                if VG.db then VG.db.minimapAngle = deg end
+                positionMinimapBtn(self, deg)
+            end)
+        end)
+        b:SetScript("OnDragStop", function(self)
+            self._dragging = false
+            self:SetScript("OnUpdate", nil)
+        end)
+
+        b:SetScript("OnEnter", function(self)
+            self:SetBackdropBorderColor(COLORS.amber[1], COLORS.amber[2], COLORS.amber[3], 1)
+            GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+            GameTooltip:AddLine("Vigilance  |cff64748bv" .. VG.VERSION .. "|r", 0.96, 0.36, 0.36)
+            if VG.db and VG.db.pvpRecord then
+                local w = VG.db.pvpRecord.world or {}
+                local bg = VG.db.pvpRecord.bg or {}
+                GameTooltip:AddDoubleLine("World PvP:",
+                    string.format("%dK - %dD (%s K/D)", w.kills or 0, w.deaths or 0, formatKD(w.kills, w.deaths)),
+                    0.85, 0.90, 0.95, 0.20, 0.83, 0.60)
+                local wl = ((bg.wins or 0) > 0 or (bg.losses or 0) > 0)
+                    and string.format(" · %dW-%dL", bg.wins or 0, bg.losses or 0) or ""
+                GameTooltip:AddDoubleLine("Battlegrounds:",
+                    string.format("%d KB / %d HK - %dD%s", bg.kills or 0, bg.hks or 0, bg.deaths or 0, wl),
+                    0.85, 0.90, 0.95, 0.96, 0.62, 0.04)
+            end
+            local nRivals, nTruces = 0, 0
+            for _, g in pairs((VG.db and VG.db.grudges) or {}) do
+                if type(g) == "table" then
+                    if g.tag == "TRUCE" then nTruces = nTruces + 1 else nRivals = nRivals + 1 end
+                end
+            end
+            GameTooltip:AddDoubleLine("Grudge Book:", string.format("%d rivals · %d truces", nRivals, nTruces),
+                0.75, 0.82, 0.90, 1.00, 0.84, 0.00)
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine("Left-Click: Toggle Grudge Book ([BOOK])", 0.85, 0.90, 0.95)
+            GameTooltip:AddLine("Right-Click: Open Kill / BG Log", 0.85, 0.90, 0.95)
+            GameTooltip:AddLine("Drag: Move along minimap ring", 0.58, 0.64, 0.72)
+            GameTooltip:Show()
+        end)
+        b:SetScript("OnLeave", function(self)
+            self:SetBackdropBorderColor(COLORS.crimson[1], COLORS.crimson[2], COLORS.crimson[3], 1)
+            GameTooltip:Hide()
+        end)
+        minimapBtn = b
+    end
+    positionMinimapBtn(minimapBtn, (VG.db and VG.db.minimapAngle) or 144)
+    local show = (not VG.db) or (VG.db.showMinimap ~= false)
+    minimapBtn:SetShown(show)
 end
 
 -- =========================================================================
@@ -2580,18 +3291,26 @@ end
 -- EVENT DRIVER (Zero COMBAT_LOG_EVENT_UNFILTERED; 100% Forever 1.60.1 safe)
 -- =========================================================================
 local evFrame = CreateFrame("Frame")
-evFrame:RegisterEvent("ADDON_LOADED")
-evFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
-evFrame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
-evFrame:RegisterEvent("NAME_PLATE_UNIT_ADDED")
-evFrame:RegisterEvent("UPDATE_MOUSEOVER_UNIT")
-evFrame:RegisterEvent("PLAYER_TARGET_CHANGED")
-evFrame:RegisterEvent("UNIT_TARGET")
-evFrame:RegisterEvent("UNIT_HEALTH")
-evFrame:RegisterEvent("CHAT_MSG_COMBAT_HONOR_GAIN")
-evFrame:RegisterEvent("PLAYER_DEAD")
-evFrame:RegisterEvent("PLAYER_LOGOUT")
-evFrame:RegisterEvent("UPDATE_BATTLEFIELD_SCORE")
+local function safeRegEv(ev)
+    pcall(evFrame.RegisterEvent, evFrame, ev)
+end
+safeRegEv("ADDON_LOADED")
+safeRegEv("PLAYER_ENTERING_WORLD")
+safeRegEv("ZONE_CHANGED_NEW_AREA")
+safeRegEv("NAME_PLATE_UNIT_ADDED")
+safeRegEv("UPDATE_MOUSEOVER_UNIT")
+safeRegEv("PLAYER_TARGET_CHANGED")
+safeRegEv("UNIT_TARGET")
+safeRegEv("UNIT_HEALTH")
+safeRegEv("CHAT_MSG_COMBAT_HONOR_GAIN")
+safeRegEv("PLAYER_DEAD")
+safeRegEv("PLAYER_LOGOUT")
+safeRegEv("UPDATE_BATTLEFIELD_SCORE")
+safeRegEv("UPDATE_BATTLEFIELD_STATUS")
+safeRegEv("PVP_MATCH_ACTIVE")
+safeRegEv("PVP_MATCH_STATE_CHANGED")
+safeRegEv("PVP_MATCH_COMPLETE")
+safeRegEv("PLAYER_PVP_KILLS_CHANGED")
 
 local ticker = nil
 local bgTickCount = 0
@@ -2600,13 +3319,17 @@ evFrame:SetScript("OnEvent", function(_, event, arg1)
     if event == "ADDON_LOADED" and arg1 == ADDON_NAME then
         initDB()
         hookWorldMap()
+        ensureMinimapButton()
+        hookBGScoreboardFrames()
         if not ticker and C_Timer and C_Timer.NewTicker then
             ticker = C_Timer.NewTicker(2.0, function()
                 if isInBattleground() then
                     bgTickCount = bgTickCount + 1
-                    if bgTickCount >= 8 then
+                    if bgTickCount >= 3 then
                         bgTickCount = 0
+                        hookBGScoreboardFrames()
                         if RequestBattlefieldScoreData then pcall(RequestBattlefieldScoreData) end
+                        C_Timer.After(0.4, VG.RefreshBGForecast)
                     end
                 else
                     sweepVisibleNameplates()
@@ -2635,11 +3358,13 @@ evFrame:SetScript("OnEvent", function(_, event, arg1)
         previewActive = false
         threats = {}
         engaged = {}
+        ensureMinimapButton()
         if threatFrame then threatFrame:Hide() end
         if isInBattleground() then
             if RequestBattlefieldScoreData then pcall(RequestBattlefieldScoreData) end
             C_Timer.After(1.5, VG.RefreshBGForecast)
         else
+            activeBGMatch = nil
             if bgFrame then bgFrame:Hide() end
             C_Timer.After(1.0, sweepVisibleNameplates)
         end
@@ -2666,7 +3391,10 @@ evFrame:SetScript("OnEvent", function(_, event, arg1)
         end
 
     elseif event == "CHAT_MSG_COMBAT_HONOR_GAIN" then
-        if type(arg1) == "string" then
+        if isInBattleground() then
+            if RequestBattlefieldScoreData then pcall(RequestBattlefieldScoreData) end
+            C_Timer.After(0.5, VG.RefreshBGForecast)
+        elseif type(arg1) == "string" then
             handleHonorGainChat(arg1)
         end
 
@@ -2677,21 +3405,48 @@ evFrame:SetScript("OnEvent", function(_, event, arg1)
         inspectEnemyUnit("target", false)
 
     elseif event == "PLAYER_DEAD" then
-        if not isInAnyInstance() then
-            if lastAggressor and (time() - (lastAggressor.t or 0)) <= 30 then
-                recordMapEvent("PVP_DEATH", lastAggressor.name, lastAggressor.classLabel, lastAggressor.isSkull and -1 or lastAggressor.level)
-                showLastAggressorPrompt(lastAggressor)
+        if isInBattleground() then
+            -- Immediately increment BG death counter (never secret) and request scoreboard refresh
+            local m = ensureActiveBGMatch()
+            if m then
+                m.eventDeaths = (m.eventDeaths or 0) + 1
+                syncBattlegroundRecord()
+            end
+            C_Timer.After(0.8, function()
+                if isInBattleground() then
+                    if RequestBattlefieldScoreData then pcall(RequestBattlefieldScoreData) end
+                    C_Timer.After(0.4, VG.RefreshBGForecast)
+                end
+            end)
+        elseif not isInAnyInstance() then
+            local killer = resolveWorldPvPKiller()
+            if killer then
+                recordMapEvent("PVP_DEATH", killer.name, killer.classLabel, killer.isSkull and -1 or killer.level)
+                recordWorldPvPDeath(killer)
+                showLastAggressorPrompt(killer)
             else
                 recordMapEvent("PVE_DEATH", nil, nil, nil)
             end
         end
 
     elseif event == "PLAYER_LOGOUT" then
+        if isInBattleground() then
+            syncBattlegroundRecord(true)
+        end
         flushSessionTrafficToDB()
 
-    elseif event == "UPDATE_BATTLEFIELD_SCORE" then
+    elseif event == "UPDATE_BATTLEFIELD_SCORE" or event == "UPDATE_BATTLEFIELD_STATUS"
+        or event == "PVP_MATCH_ACTIVE" or event == "PVP_MATCH_STATE_CHANGED"
+        or event == "PVP_MATCH_COMPLETE" or event == "PLAYER_PVP_KILLS_CHANGED" then
         if isInBattleground() then
+            hookBGScoreboardFrames()
+            if event ~= "UPDATE_BATTLEFIELD_SCORE" and RequestBattlefieldScoreData then
+                pcall(RequestBattlefieldScoreData)
+            end
             VG.RefreshBGForecast()
+            if event == "PVP_MATCH_COMPLETE" or event == "PVP_MATCH_STATE_CHANGED" then
+                C_Timer.After(0.6, VG.RefreshBGForecast)
+            end
         end
     end
 end)
@@ -2707,11 +3462,52 @@ SlashCmdList["VIGILANCE"] = function(msg)
         VG.ShowPreview()
     elseif cmd == "maptest" or cmd == "map" then
         VG.ToggleMapPreview()
-    elseif cmd == "book" or cmd == "grudge" or cmd == "grudges" or cmd == "rivals" or cmd == "history" or cmd == "kills" or cmd == "killlog" or cmd == "traffic" or cmd == "heat" then
+    elseif cmd == "minimap" then
+        VG.db.showMinimap = not VG.db.showMinimap
+        ensureMinimapButton()
+        print("|cff38bdf8[Vigilance]|r Minimap button: " .. (VG.db.showMinimap and "SHOWN" or "HIDDEN"))
+    elseif cmd == "kd" or cmd == "record" then
+        local w = (VG.db and VG.db.pvpRecord and VG.db.pvpRecord.world) or {}
+        local b = (VG.db and VG.db.pvpRecord and VG.db.pvpRecord.bg) or {}
+        print(string.format("|cff38bdf8[Vigilance]|r World PvP: |cff34d399%dK|r - |cfff87171%dD|r (%s K/D)  ·  Battlegrounds: |cff34d399%d KB|r (%d HK) - |cfff87171%dD|r (%s K/D · %dW-%dL)",
+            w.kills or 0, w.deaths or 0, formatKD(w.kills, w.deaths),
+            b.kills or 0, b.hks or 0, b.deaths or 0, formatKD(b.kills, b.deaths), b.wins or 0, b.losses or 0))
+    elseif cmd == "bgdebug" then
+        local inBG = isInBattleground()
+        local nScores = (GetNumBattlefieldScores and safeCall(GetNumBattlefieldScores)) or 0
+        local sc = readMyBGScore()
+        local done = isBGMatchComplete()
+        local w = getBGWinnerFaction()
+        local rawW = (C_PvP and C_PvP.GetActiveMatchWinner) and safeCall(C_PvP.GetActiveMatchWinner) or nil
+        local lhk = getLifetimeHKs()
+        local skb = getCareerKillingBlows()
+        local myGuid = safeCall(UnitGUID, "player")
+        local gInfo = (myGuid and C_PvP and C_PvP.GetScoreInfoByPlayerGuid) and select(2, pcall(C_PvP.GetScoreInfoByPlayerGuid, myGuid)) or nil
+        local secFlags = ""
+        if type(gInfo) == "table" then
+            secFlags = string.format(" sec(kb=%s,hk=%s,d=%s,dmg=%s)",
+                tostring(isSecret(gInfo.killingBlows)), tostring(isSecret(gInfo.honorableKills)),
+                tostring(isSecret(gInfo.deaths)), tostring(isSecret(gInfo.damageDone)))
+        end
+        print(string.format("|cff38bdf8[Vigilance BG Debug]|r inBG=%s scores=%s done=%s win=%s(raw=%s) lifeHK=%s statKB=%s%s",
+            tostring(inBG), tostring(nScores), tostring(done), tostring(w), tostring(rawW), tostring(lhk), tostring(skb), secFlags))
+        if sc then
+            print(string.format("  readScore: KB=%d HK=%d D=%d Dmg=%d Heal=%d", sc.kb, sc.hk, sc.deaths, sc.dmg, sc.heal))
+        else
+            print("  readScore: nil (myFull=" .. tostring(getFullPlayerName("player")) .. ", myShort=" .. tostring(safeCall(UnitName, "player")) .. ")")
+        end
+        if activeBGMatch then
+            print(string.format("  activeMatch: %s [%s] KB=%d HK=%d D=%d evD=%d",
+                tostring(activeBGMatch.bgName), tostring(activeBGMatch.result),
+                activeBGMatch.kb or 0, activeBGMatch.hk or 0, activeBGMatch.deaths or 0, activeBGMatch.eventDeaths or 0))
+        end
+    elseif cmd == "book" or cmd == "grudge" or cmd == "grudges" or cmd == "rivals" or cmd == "history" or cmd == "kills" or cmd == "killlog" or cmd == "bglog" or cmd == "traffic" or cmd == "heat" then
         if cmd == "history" then
             bookTab = "HISTORY"
         elseif cmd == "kills" or cmd == "killlog" then
             bookTab = "KILLS"
+        elseif cmd == "bglog" then
+            bookTab = "BGLOG"
         elseif cmd == "traffic" or cmd == "heat" then
             bookTab = "TRAFFIC"
         else
@@ -2721,6 +3517,10 @@ SlashCmdList["VIGILANCE"] = function(msg)
         if f:IsShown() and cmd == "book" then
             f:Hide()
         else
+            if isInBattleground() then
+                if RequestBattlefieldScoreData then pcall(RequestBattlefieldScoreData) end
+                if VG.RefreshBGForecast then VG.RefreshBGForecast() end
+            end
             f:Show()
             refreshBookFrame()
         end
@@ -2831,9 +3631,12 @@ SlashCmdList["VIGILANCE"] = function(msg)
         if RequestBattlefieldScoreData then pcall(RequestBattlefieldScoreData) end
         VG.RefreshBGForecast()
     else
-        print("|cff38bdf8[Vigilance]|r v" .. VG.VERSION .. " — RP-PvP Shockadin Radar, Kill Log & BG Forecast:")
-        print("  /vig book — open Grudge Book, Kill Log, Traffic & History")
-        print("  /vig kills — open World PvP Kill Log directly")
+        print("|cff38bdf8[Vigilance]|r v" .. VG.VERSION .. " — RP-PvP Shockadin Radar, PvP K/D Log & BG Forecast:")
+        print("  /vig book — open Grudge Book, World/BG K/D, Kill Log & Traffic")
+        print("  /vig kd — print separated World PvP vs. Battleground K/D")
+        print("  /vig kills — open World PvP Kills & Deaths directly")
+        print("  /vig bglog — open Battleground Match Log directly")
+        print("  /vig minimap — toggle VIG minimap ring button (" .. (VG.db and VG.db.showMinimap and "ON" or "OFF") .. ")")
         print("  /vig traffic — open Zone Enemy Traffic (enemies/hr by hour)")
         print("  /vig maptest — preview World Map pins & continent heat bubbles")
         print("  /vig kill [note] — manually log a kill on target (or last enemy)")
