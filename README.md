@@ -19,7 +19,12 @@ Zero external libraries, zero `COMBAT_LOG_EVENT_UNFILTERED`, and 100% ToS-compli
 2. Enable **Vigilance** at Character Select.
 3. Click **`VIG`** on the minimap ring or run `/vig book` (`/vig` for all commands).
 
+## Support
+All features are 100% free and open source with no paywalls or in-game nags. If **Vigilance** saves you from a gank or tracks your rivalries and you'd like to support ongoing development of the Forever suite:
+
+- **Patreon:** https://www.patreon.com/Vaehl
+
 ## Credits & Authors
 **Authors:** **Vaehl & Vane (Gemini)**
 
-Designed, directed, and field-tested by **Vaehl**, and co-authored in collaboration with **Vane** (Google Gemini / Antigravity). Part of the zero-library Forever suite alongside **Azeroth Meteorology** and **Cadence**.
+Designed, directed, and field-tested by **Vaehl**, and co-authored in collaboration with **Vane** (Google Gemini / Antigravity). Part of the zero-library Forever suite alongside [Azeroth Meteorology](https://github.com/sodamonster01/BetaSoul) and [Cadence](https://github.com/sodamonster01/Cadence).
