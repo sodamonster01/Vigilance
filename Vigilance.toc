@@ -4,5 +4,6 @@
 ## Author: Vaehl & Vane (Gemini)
 ## Version: 0.7.1
 ## SavedVariables: VigilanceDB
+## X-Curse-Project-ID: 1845243
 
 Vigilance.lua
