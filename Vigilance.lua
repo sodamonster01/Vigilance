@@ -1,0 +1,2847 @@
+local ADDON_NAME, VG = ...
+
+VG.VERSION = "0.6.0"
+
+-- =========================================================================
+-- SHOCKADIN MATCHUP TABLE (Tuned for Vaehl's Paladin)
+-- =========================================================================
+local MATCHUP = {
+    WARLOCK = { tier = "MEAN", label = "Warlock", short = "Lock", note = "Drain / Fear",       drainer = true  },
+    MAGE    = { tier = "MEAN", label = "Mage",    short = "Mage", note = "Kite / Nova",        drainer = false },
+    HUNTER  = { tier = "MEAN", label = "Hunter",  short = "Hunt", note = "Mana Drain / Kite",  drainer = true  },
+    PRIEST  = { tier = "MEAN", label = "Priest",  short = "Pri",  note = "Mana Burn / Dispel", drainer = true  },
+    DRUID   = { tier = "SLOG", label = "Druid",   short = "Dru",  note = "Root / Shift Slog",  drainer = false },
+    SHAMAN  = { tier = "SLOG", label = "Shaman",  short = "Sham", note = "Purge / Totem Slog", drainer = false },
+    ROGUE   = { tier = "GOOD", label = "Rogue",   short = "Rog",  note = "Plate / Bubble Food",drainer = false },
+    WARRIOR = { tier = "GOOD", label = "Warrior", short = "War",  note = "Holy Shock Brawl",   drainer = false },
+    PALADIN = { tier = "GOOD", label = "Paladin", short = "Pal",  note = "Mirror Brawl",       drainer = false },
+}
+
+local COLORS = {
+    bg      = { 0.043, 0.063, 0.090, 0.95 },
+    panel   = { 0.075, 0.106, 0.149, 0.95 },
+    panelHi = { 0.110, 0.160, 0.225, 0.98 },
+    border  = { 0.130, 0.195, 0.275, 1.00 },
+    cyan    = { 0.220, 0.741, 0.973, 1.00 },
+    emerald = { 0.200, 0.830, 0.600, 1.00 },
+    amber   = { 0.961, 0.620, 0.043, 1.00 },
+    gold    = { 1.000, 0.840, 0.000, 1.00 },
+    crimson = { 0.960, 0.360, 0.360, 1.00 },
+    danger  = { 1.000, 0.180, 0.180, 1.00 },
+    text    = { 0.890, 0.920, 0.960, 1.00 },
+    muted   = { 0.540, 0.620, 0.720, 1.00 },
+}
+
+local TIER_COLOR = {
+    RUN  = COLORS.danger,
+    MEAN = COLORS.crimson,
+    SLOG = COLORS.amber,
+    GOOD = COLORS.emerald,
+}
+
+local TIER_HEX = {
+    RUN  = "|cffff2a2a",
+    MEAN = "|cfff87171",
+    SLOG = "|cfff59e0b",
+    GOOD = "|cff34d399",
+}
+
+local TIER_ORDER = { RUN = 0, MEAN = 1, SLOG = 2, GOOD = 3 }
+
+local THREAT_TTL = 14          -- seconds before an out-of-sight enemy fades off the HUD
+local SOUND_COOLDOWN = 18      -- seconds before re-pinging for the same enemy
+local ENCOUNTER_GAP = 600      -- 10 min gap to count as a new encounter in history
+local MAX_SEEN_ENTRIES = 300   -- cap encounter memory so SavedVariables stays tiny
+local MAX_KILL_LOG = 500       -- cap World PvP kill log (exported to Waystone)
+local MAX_MAP_EVENTS = 600     -- cap World Map pin/heatmap events (deaths, kills, PvP fights)
+local TRAFFIC_DEDUPE_SEC = 900 -- 15 min per-enemy per-zone dedupe so AFK players don't inflate traffic
+local FIGHT_PIN_COOLDOWN = 120 -- 2 min per-enemy cooldown so one duel drops 1 skirmish pin, not 40
+local ENGAGED_TTL = 30         -- seconds an engaged living enemy stays eligible for death-transition kill detect
+local KILL_DEDUPE_WINDOW = 20  -- seconds to dedupe/merge UNIT_HEALTH + HONOR_GAIN for the same victim
+local TWINK_THRESHOLD_PCT = 30 -- +30% above expected quest-green HP triggers Twink Alert
+local RUN_LEVEL_DIFF = 6       -- +6 levels above you (up through ?? Skull) triggers [RUN]
+
+-- =========================================================================
+-- SAFE HELPERS (WoW: Forever 1.60.1 secret-value & combat guards)
+-- =========================================================================
+local function isSecret(v)
+    return issecretvalue and issecretvalue(v)
+end
+
+local function safeCall(fn, ...)
+    if type(fn) ~= "function" then return nil end
+    local ok, a, b, c = pcall(fn, ...)
+    if not ok then return nil end
+    if isSecret(a) then a = nil end
+    if isSecret(b) then b = nil end
+    if isSecret(c) then c = nil end
+    return a, b, c
+end
+
+-- Classic Vanilla expected quest-green Max HP curves by armor/health class archetype
+local HP_ANCHORS = {
+    CLOTH  = { {1,65}, {10,210}, {20,470}, {30,880},  {40,1420}, {50,2100}, {60,2950} },
+    MEDIUM = { {1,80}, {10,245}, {20,560}, {30,1050}, {40,1680}, {50,2480}, {60,3450} },
+    HEAVY  = { {1,90}, {10,275}, {20,640}, {30,1180}, {40,1900}, {50,2800}, {60,3900} },
+}
+
+local CLASS_HP_GROUP = {
+    MAGE = "CLOTH", PRIEST = "CLOTH", WARLOCK = "CLOTH",
+    HUNTER = "MEDIUM", ROGUE = "MEDIUM", SHAMAN = "MEDIUM", DRUID = "MEDIUM",
+    WARRIOR = "HEAVY", PALADIN = "HEAVY",
+}
+
+local function expectedClassHP(classFile, level, isBearForm)
+    if type(level) ~= "number" or level < 1 then return nil end
+    local up = (type(classFile) == "string") and classFile:upper():gsub("%s+", "") or ""
+    local grp = CLASS_HP_GROUP[up] or "MEDIUM"
+    local pts = HP_ANCHORS[grp]
+    local lvl = math.max(1, math.min(60, level))
+    local base = pts[#pts][2]
+    for i = 1, #pts - 1 do
+        local l1, h1 = pts[i][1], pts[i][2]
+        local l2, h2 = pts[i + 1][1], pts[i + 1][2]
+        if lvl >= l1 and lvl <= l2 then
+            local t = (lvl - l1) / math.max(1, l2 - l1)
+            base = math.floor(h1 + (h2 - h1) * t + 0.5)
+            break
+        end
+    end
+    if up == "DRUID" and isBearForm then
+        base = math.floor(base * 1.45 + 0.5)
+    end
+    return base
+end
+
+local function evaluateTwinkHP(unit, classFile, level)
+    if type(level) ~= "number" or level < 15 then return nil, nil, nil, false end
+    local maxHP = safeCall(UnitHealthMax, unit)
+    if type(maxHP) ~= "number" or maxHP <= 0 then return nil, nil, nil, false end
+    local pType = safeCall(UnitPowerType, unit)
+    local isBear = (type(classFile) == "string" and classFile:upper() == "DRUID" and pType == 1)
+    local baseHP = expectedClassHP(classFile, level, isBear)
+    if not baseHP or baseHP <= 0 then return maxHP, nil, nil, false end
+    local pctAbove = ((maxHP - baseHP) / baseHP) * 100
+    return maxHP, baseHP, pctAbove, (pctAbove >= TWINK_THRESHOLD_PCT)
+end
+
+local function formatHP(hp)
+    if type(hp) ~= "number" or hp <= 0 then return "--" end
+    if hp >= 1000 then return string.format("%.1fk", hp / 1000) end
+    return tostring(math.floor(hp + 0.5))
+end
+
+local function styleBox(frame, bg, border)
+    if not frame or not frame.SetBackdrop then return end
+    frame:SetBackdrop({
+        bgFile = "Interface\\Buttons\\WHITE8x8",
+        edgeFile = "Interface\\Buttons\\WHITE8x8",
+        edgeSize = 1,
+    })
+    bg = bg or COLORS.bg
+    border = border or COLORS.border
+    frame:SetBackdropColor(bg[1], bg[2], bg[3], bg[4] or 0.95)
+    frame:SetBackdropBorderColor(border[1], border[2], border[3], border[4] or 1)
+end
+
+local function makeButton(parent, label, w, h, onClick)
+    local b = CreateFrame("Button", nil, parent, "BackdropTemplate")
+    b:SetSize(w, h)
+    styleBox(b, COLORS.panel, COLORS.border)
+    local fs = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    fs:SetPoint("CENTER")
+    fs:SetFont(STANDARD_TEXT_FONT, 9, "")
+    fs:SetTextColor(COLORS.text[1], COLORS.text[2], COLORS.text[3], 1)
+    fs:SetText(label)
+    b._label = fs
+    b:SetScript("OnEnter", function(self)
+        self:SetBackdropBorderColor(COLORS.cyan[1], COLORS.cyan[2], COLORS.cyan[3], 0.9)
+    end)
+    b:SetScript("OnLeave", function(self)
+        local c = self._active and COLORS.cyan or COLORS.border
+        self:SetBackdropBorderColor(c[1], c[2], c[3], 1)
+    end)
+    b:SetScript("OnClick", onClick)
+    function b:SetActive(flag)
+        self._active = flag and true or false
+        if flag then
+            self:SetBackdropColor(0.09, 0.19, 0.28, 1)
+            self:SetBackdropBorderColor(COLORS.cyan[1], COLORS.cyan[2], COLORS.cyan[3], 1)
+            self._label:SetTextColor(COLORS.cyan[1], COLORS.cyan[2], COLORS.cyan[3], 1)
+        else
+            self:SetBackdropColor(COLORS.panel[1], COLORS.panel[2], COLORS.panel[3], 1)
+            self:SetBackdropBorderColor(COLORS.border[1], COLORS.border[2], COLORS.border[3], 1)
+            self._label:SetTextColor(COLORS.text[1], COLORS.text[2], COLORS.text[3], 1)
+        end
+    end
+    return b
+end
+
+local function normKey(s)
+    if type(s) ~= "string" then return "" end
+    return s:lower():match("^%s*(.-)%s*$") or ""
+end
+
+local function isInBattleground()
+    if not IsInInstance then return false end
+    local ok, inInst, instType = pcall(IsInInstance)
+    return ok and inInst and instType == "pvp"
+end
+
+local function isInAnyInstance()
+    if not IsInInstance then return false end
+    local ok, inInst = pcall(IsInInstance)
+    return ok and inInst == true
+end
+
+local function getMatchup(classFile)
+    if type(classFile) == "string" then
+        local up = classFile:upper():gsub("%s+", "")
+        if MATCHUP[up] then return MATCHUP[up] end
+    end
+    return { tier = "SLOG", label = tostring(classFile or "Unknown"), short = "?", note = "Unknown", drainer = false }
+end
+
+-- Forever 1.60.1 First+Last name resolver (UnitName returns only first name; GetUnitName(u,true) returns "First Last")
+local function getFullPlayerName(unit)
+    local full = safeCall(GetUnitName, unit, true)
+    if type(full) == "string" and full ~= "" then
+        local cleaned = full:gsub("%s*%-%s*[^%s]+$", "")
+        if cleaned ~= "" then return cleaned end
+    end
+    local pvp = safeCall(UnitPVPName, unit)
+    if type(pvp) == "string" and pvp ~= "" then return pvp end
+    return safeCall(UnitName, unit)
+end
+
+local function getCurrentZone()
+    local z = safeCall(GetRealZoneText)
+    if type(z) == "string" and z ~= "" then return z end
+    z = safeCall(GetZoneText)
+    return (type(z) == "string" and z ~= "") and z or "Azeroth"
+end
+
+local function getCurrentSubZone()
+    local sz = safeCall(GetSubZoneText)
+    return (type(sz) == "string") and sz or ""
+end
+
+local function formatAgo(ts)
+    if type(ts) ~= "number" or ts <= 0 then return "" end
+    local d = math.max(0, time() - ts)
+    if d < 60 then return "just now"
+    elseif d < 3600 then return math.floor(d / 60) .. "m ago"
+    elseif d < 86400 then return math.floor(d / 3600) .. "h ago"
+    else return math.floor(d / 86400) .. "d ago" end
+end
+
+local function initDB()
+    if type(VigilanceDB) ~= "table" then VigilanceDB = {} end
+    if VigilanceDB.sound == nil then VigilanceDB.sound = true end
+    if VigilanceDB.onlyAtOrAbove == nil then VigilanceDB.onlyAtOrAbove = true end
+    if VigilanceDB.enabled == nil then VigilanceDB.enabled = true end
+    if type(VigilanceDB.threatPos) ~= "table" then
+        VigilanceDB.threatPos = { point = "TOP", x = 0, y = -110 }
+    end
+    if type(VigilanceDB.bgPos) ~= "table" then
+        VigilanceDB.bgPos = { point = "TOPRIGHT", x = -220, y = -110 }
+    end
+    if type(VigilanceDB.grudges) ~= "table" then VigilanceDB.grudges = {} end
+    if type(VigilanceDB.guildGrudges) ~= "table" then VigilanceDB.guildGrudges = {} end
+    if type(VigilanceDB.seen) ~= "table" then VigilanceDB.seen = {} end
+    if type(VigilanceDB.kills) ~= "table" then VigilanceDB.kills = {} end
+    if type(VigilanceDB.traffic) ~= "table" then VigilanceDB.traffic = {} end
+    if type(VigilanceDB.mapEvents) ~= "table" then VigilanceDB.mapEvents = {} end
+    if type(VigilanceDB.mapMode) ~= "string" then VigilanceDB.mapMode = "ALL" end
+    VG.db = VigilanceDB
+end
+
+-- =========================================================================
+-- ENEMY TRAFFIC HEATMAP (Session-Buffered -> Flushed to SavedVariables on Logout)
+-- =========================================================================
+local sessionTraffic = {}     -- [zone][hour 0..23] = { m = mins, e = uniqueEnemySightings }
+local trafficSeenWindow = {}  -- ["zone|normName"] = timestamp (15m dedupe)
+local trafficTickAccum = 0
+
+local function getCurrentHour()
+    local h = date and tonumber(date("%H"))
+    return (type(h) == "number" and h >= 0 and h <= 23) and h or 0
+end
+
+local function ensureSessionBucket(zone, hour)
+    if not zone or zone == "" or zone == "Azeroth" then return nil end
+    local zt = sessionTraffic[zone]
+    if not zt then
+        zt = {}
+        sessionTraffic[zone] = zt
+    end
+    local b = zt[hour]
+    if not b then
+        b = { m = 0, e = 0 }
+        zt[hour] = b
+    end
+    return b
+end
+
+local function tickTrafficMinute()
+    if not VG.db or not VG.db.enabled then return end
+    if isInAnyInstance() then return end
+    local zone = getCurrentZone()
+    if not zone or zone == "" or zone == "Azeroth" then return end
+    local b = ensureSessionBucket(zone, getCurrentHour())
+    if b then
+        b.m = (b.m or 0) + 1
+    end
+end
+
+local function recordTrafficEnemy(name, zone)
+    if not VG.db or not VG.db.enabled then return end
+    if isInAnyInstance() then return end
+    local nk = normKey(name)
+    if nk == "" or not zone or zone == "" or zone == "Azeroth" then return end
+    local now = time()
+    local dKey = zone .. "|" .. nk
+    local prevT = trafficSeenWindow[dKey]
+    if prevT and (now - prevT) < TRAFFIC_DEDUPE_SEC then
+        return
+    end
+    trafficSeenWindow[dKey] = now
+    local b = ensureSessionBucket(zone, getCurrentHour())
+    if b then
+        b.e = (b.e or 0) + 1
+    end
+end
+
+local function flushSessionTrafficToDB()
+    if not VG.db then return end
+    if type(VG.db.traffic) ~= "table" then VG.db.traffic = {} end
+    for zone, hours in pairs(sessionTraffic) do
+        if type(hours) == "table" then
+            local dz = VG.db.traffic[zone]
+            if type(dz) ~= "table" then
+                dz = {}
+                VG.db.traffic[zone] = dz
+            end
+            for hr, b in pairs(hours) do
+                if type(b) == "table" and ((b.m or 0) > 0 or (b.e or 0) > 0) then
+                    local dbB = dz[hr]
+                    if type(dbB) ~= "table" then
+                        dbB = { m = 0, e = 0 }
+                        dz[hr] = dbB
+                    end
+                    -- If enemy spotted before first 60s minute tick elapsed, credit 1 min so rate stays finite
+                    local addM = (b.m or 0)
+                    if addM == 0 and (b.e or 0) > 0 then addM = 1 end
+                    dbB.m = (dbB.m or 0) + addM
+                    dbB.e = (dbB.e or 0) + (b.e or 0)
+                end
+            end
+        end
+    end
+    sessionTraffic = {}
+end
+
+-- =========================================================================
+-- WORLD MAP DEATH & PVP HEATMAP OVERLAY (Taint-Free Canvas Pins + Continent Bubbles)
+-- =========================================================================
+local mapOverlay = nil
+local mapToolbar = nil
+local mapPins = {}
+local mapBubbles = {}
+local mapHooked = false
+local mapPreviewEvents = nil
+local lastFightPinByKey = {}
+
+local function getPlayerMapCoords()
+    if isInAnyInstance() then return nil, nil, nil end
+    if not C_Map or not C_Map.GetBestMapForUnit or not C_Map.GetPlayerMapPosition then
+        return nil, nil, nil
+    end
+    local okM, mapID = pcall(C_Map.GetBestMapForUnit, "player")
+    if not okM or isSecret(mapID) or type(mapID) ~= "number" or mapID <= 0 then
+        return nil, nil, nil
+    end
+    local okP, pos = pcall(C_Map.GetPlayerMapPosition, mapID, "player")
+    if not okP or type(pos) ~= "table" then return mapID, nil, nil end
+    local x = tonumber(pos.x)
+    local y = tonumber(pos.y)
+    if not x or not y or (x == 0 and y == 0) then return mapID, nil, nil end
+    x = math.floor(x * 10000 + 0.5) / 10000
+    y = math.floor(y * 10000 + 0.5) / 10000
+    return mapID, x, y
+end
+
+local refreshMapOverlay -- forward declaration
+local getCombinedTrafficZones -- forward declaration
+
+local function recordMapEvent(kind, who, classLabel, level)
+    if not VG.db or type(VG.db.mapEvents) ~= "table" then return nil end
+    if isInAnyInstance() then return nil end
+    local mapID, x, y = getPlayerMapCoords()
+    if not mapID or not x or not y then return nil end
+
+    local ev = {
+        t       = time(),
+        kind    = kind, -- "PVP_KILL" | "PVP_DEATH" | "PVE_DEATH" | "PVP_FIGHT"
+        mapID   = mapID,
+        x       = x,
+        y       = y,
+        zone    = getCurrentZone(),
+        subZone = getCurrentSubZone(),
+        who     = (type(who) == "string" and who ~= "") and who or nil,
+        class   = (type(classLabel) == "string" and classLabel ~= "") and classLabel or nil,
+        level   = (type(level) == "number") and level or nil,
+        myLvl   = safeCall(UnitLevel, "player") or 1,
+        char    = getFullPlayerName("player") or safeCall(UnitName, "player") or "Player",
+    }
+    table.insert(VG.db.mapEvents, ev)
+    while #VG.db.mapEvents > MAX_MAP_EVENTS do
+        table.remove(VG.db.mapEvents, 1)
+    end
+    if refreshMapOverlay and WorldMapFrame and WorldMapFrame:IsShown() then
+        refreshMapOverlay()
+    end
+    return ev
+end
+
+local function mapEventMatchesMode(ev, mode)
+    if mode == "OFF" then return false end
+    if mode == "ALL" then return true end
+    if mode == "PVP" then
+        return ev.kind == "PVP_KILL" or ev.kind == "PVP_DEATH" or ev.kind == "PVP_FIGHT"
+    end
+    if mode == "DEATHS" then
+        return ev.kind == "PVP_DEATH" or ev.kind == "PVE_DEATH"
+    end
+    return true
+end
+
+local function ensureMapOverlayFrames()
+    if not WorldMapFrame or not WorldMapFrame.GetCanvas then return false end
+    local canvas = WorldMapFrame:GetCanvas()
+    if not canvas then return false end
+
+    if not mapOverlay then
+        local ov = CreateFrame("Frame", "VigilanceMapOverlay", canvas)
+        ov:SetAllPoints(canvas)
+        ov:SetFrameLevel(2520)
+        ov:EnableMouse(false)
+        mapOverlay = ov
+    end
+
+    if not mapToolbar then
+        local host = WorldMapFrame.ScrollContainer or WorldMapFrame
+        local bar = CreateFrame("Frame", "VigilanceMapToolbar", host, "BackdropTemplate")
+        bar:SetSize(372, 24)
+        bar:SetPoint("BOTTOMLEFT", host, "BOTTOMLEFT", 10, 10)
+        bar:SetFrameStrata("HIGH")
+        bar:SetFrameLevel(200)
+        bar:EnableMouse(true)
+        styleBox(bar, COLORS.bg, COLORS.cyan)
+
+        local lbl = bar:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        lbl:SetPoint("LEFT", 7, 0)
+        lbl:SetFont(STANDARD_TEXT_FONT, 9, "OUTLINE")
+        lbl:SetTextColor(COLORS.cyan[1], COLORS.cyan[2], COLORS.cyan[3], 1)
+        lbl:SetText("VIG MAP:")
+
+        local modes = {
+            { key = "ALL",    label = "ALL",    w = 34 },
+            { key = "PVP",    label = "PVP",    w = 34 },
+            { key = "DEATHS", label = "DEATHS", w = 52 },
+            { key = "OFF",    label = "OFF",    w = 32 },
+        }
+        bar._btns = {}
+        local prev = lbl
+        for idx, m in ipairs(modes) do
+            local b = makeButton(bar, m.label, m.w, 16, function()
+                if VG.db then VG.db.mapMode = m.key end
+                if refreshMapOverlay then refreshMapOverlay() end
+            end)
+            b:SetPoint("LEFT", prev, "RIGHT", (idx == 1) and 6 or 3, 0)
+            b._label:SetFont(STANDARD_TEXT_FONT, 8, "")
+            bar._btns[m.key] = b
+            prev = b
+        end
+
+        local stat = bar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        stat:SetPoint("LEFT", prev, "RIGHT", 8, 0)
+        stat:SetPoint("RIGHT", bar, "RIGHT", -6, 0)
+        stat:SetJustifyH("RIGHT")
+        stat:SetWordWrap(false)
+        stat:SetFont(STANDARD_TEXT_FONT, 9, "")
+        stat:SetTextColor(COLORS.muted[1], COLORS.muted[2], COLORS.muted[3], 1)
+        bar._stat = stat
+
+        mapToolbar = bar
+    end
+    return true
+end
+
+refreshMapOverlay = function()
+    if not VG.db or not WorldMapFrame or not WorldMapFrame:IsShown() then return end
+    if not ensureMapOverlayFrames() then return end
+
+    local mode = VG.db.mapMode or "ALL"
+    if mapToolbar and mapToolbar._btns then
+        for k, b in pairs(mapToolbar._btns) do b:SetActive(k == mode) end
+        mapToolbar:Show()
+    end
+
+    for _, pin in ipairs(mapPins) do pin:Hide() end
+    for _, bub in ipairs(mapBubbles) do bub:Hide() end
+
+    if mode == "OFF" then
+        mapOverlay:Hide()
+        if mapToolbar and mapToolbar._stat then
+            mapToolbar._stat:SetText("Overlay hidden")
+        end
+        return
+    end
+
+    local canvas = WorldMapFrame:GetCanvas()
+    local cw = canvas and canvas:GetWidth() or 0
+    local ch = canvas and canvas:GetHeight() or 0
+    if cw <= 10 or ch <= 10 then return end
+
+    local viewedMapID = WorldMapFrame.GetMapID and WorldMapFrame:GetMapID() or nil
+    if not viewedMapID then return end
+
+    local mapInfo = C_Map and C_Map.GetMapInfo and safeCall(C_Map.GetMapInfo, viewedMapID)
+    local mapType = mapInfo and mapInfo.mapType or 3
+    local viewedName = (mapInfo and mapInfo.name) or ""
+
+    -- Combine saved mapEvents with temporary /vig maptest preview events (if active)
+    local srcEvents = {}
+    for _, ev in ipairs(VG.db.mapEvents or {}) do
+        if type(ev) == "table" and mapEventMatchesMode(ev, mode) then
+            table.insert(srcEvents, ev)
+        end
+    end
+    if type(mapPreviewEvents) == "table" then
+        for _, ev in ipairs(mapPreviewEvents) do
+            if type(ev) == "table" and mapEventMatchesMode(ev, mode) then
+                table.insert(srcEvents, ev)
+            end
+        end
+    end
+
+    -- Lookup traffic rate by zone name for tooltips & scorecard
+    local trafficByZone = {}
+    for _, tr in ipairs(getCombinedTrafficZones()) do
+        trafficByZone[tr.zone] = tr
+    end
+
+    mapOverlay:SetFrameLevel(2520)
+    mapOverlay:Show()
+
+    -- Mode A: Zone map -> plot exact (x, y) pins
+    local directEvents = {}
+    for _, ev in ipairs(srcEvents) do
+        if ev.mapID == viewedMapID then
+            table.insert(directEvents, ev)
+        end
+    end
+
+    if mapType == 3 or #directEvents > 0 then
+        local kCnt, pdCnt, pveCnt, fCnt = 0, 0, 0, 0
+        for idx, ev in ipairs(directEvents) do
+            if ev.kind == "PVP_KILL" then kCnt = kCnt + 1
+            elseif ev.kind == "PVP_DEATH" then pdCnt = pdCnt + 1
+            elseif ev.kind == "PVE_DEATH" then pveCnt = pveCnt + 1
+            elseif ev.kind == "PVP_FIGHT" then fCnt = fCnt + 1 end
+
+            local pin = mapPins[idx]
+            if not pin then
+                pin = CreateFrame("Button", nil, mapOverlay, "BackdropTemplate")
+                pin:EnableMouse(true)
+                local sk = pin:CreateTexture(nil, "OVERLAY")
+                sk:SetAllPoints(pin)
+                sk:SetTexture("Interface\\TargetingFrame\\UI-TargetingFrame-Skull")
+                pin._skull = sk
+                mapPins[idx] = pin
+            end
+
+            pin:ClearAllPoints()
+            pin:SetPoint("CENTER", mapOverlay, "TOPLEFT", (ev.x or 0.5) * cw, -((ev.y or 0.5) * ch))
+            pin:SetFrameLevel(2525)
+
+            if ev.kind == "PVP_DEATH" then
+                pin:SetSize(16, 16)
+                pin:SetBackdrop(nil)
+                pin._skull:SetVertexColor(1.00, 0.20, 0.20, 1.00)
+                pin._skull:Show()
+            elseif ev.kind == "PVE_DEATH" then
+                pin:SetSize(14, 14)
+                pin:SetBackdrop(nil)
+                pin._skull:SetVertexColor(0.72, 0.78, 0.86, 0.92)
+                pin._skull:Show()
+            elseif ev.kind == "PVP_KILL" then
+                pin:SetSize(11, 11)
+                pin._skull:Hide()
+                styleBox(pin, { 0.16, 0.85, 0.55, 0.95 }, { 0.04, 0.18, 0.12, 1 })
+            else -- PVP_FIGHT
+                pin:SetSize(10, 10)
+                pin._skull:Hide()
+                styleBox(pin, { 0.96, 0.62, 0.04, 0.92 }, { 0.25, 0.14, 0.02, 1 })
+            end
+
+            pin:SetScript("OnEnter", function(self)
+                GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                if ev.kind == "PVP_KILL" then
+                    GameTooltip:AddLine("WORLD PVP KILL" .. (ev.isPreview and " (Preview)" or ""), 0.20, 0.83, 0.60)
+                elseif ev.kind == "PVP_DEATH" then
+                    GameTooltip:AddLine("WORLD PVP DEATH" .. (ev.isPreview and " (Preview)" or ""), 1.00, 0.22, 0.22)
+                elseif ev.kind == "PVE_DEATH" then
+                    GameTooltip:AddLine("PVE DEATH" .. (ev.isPreview and " (Preview)" or ""), 0.72, 0.78, 0.86)
+                else
+                    GameTooltip:AddLine("WORLD PVP SKIRMISH" .. (ev.isPreview and " (Preview)" or ""), 0.96, 0.62, 0.04)
+                end
+                if ev.who then
+                    local lvlS = (ev.level == -1) and "??" or (ev.level and ("L" .. tostring(ev.level)) or "")
+                    local clS = ev.class and (" " .. ev.class) or ""
+                    GameTooltip:AddDoubleLine("Opponent:", string.format("%s (%s%s)", ev.who, lvlS, clS),
+                        0.75, 0.82, 0.90, 1, 1, 1)
+                end
+                local loc = (ev.subZone and ev.subZone ~= "" and ev.subZone ~= ev.zone)
+                    and (tostring(ev.zone or viewedName) .. " — " .. ev.subZone) or tostring(ev.zone or viewedName)
+                GameTooltip:AddDoubleLine("Spot:", string.format("%s (%.1f, %.1f)", loc, (ev.x or 0) * 100, (ev.y or 0) * 100),
+                    0.75, 0.82, 0.90, 0.85, 0.90, 0.95)
+                if ev.myLvl then
+                    GameTooltip:AddDoubleLine("Character:", string.format("%s (L%d) · %s", tostring(ev.char or "You"), ev.myLvl, formatAgo(ev.t)),
+                        0.75, 0.82, 0.90, 0.58, 0.64, 0.72)
+                end
+                GameTooltip:Show()
+            end)
+            pin:SetScript("OnLeave", function() GameTooltip:Hide() end)
+            pin:Show()
+        end
+
+        if mapToolbar and mapToolbar._stat then
+            local tr = trafficByZone[viewedName]
+            local trStr = tr and string.format(" · %.1f/hr", tr.ratePerHr or 0) or ""
+            local prevTag = mapPreviewEvents and " [TEST]" or ""
+            mapToolbar._stat:SetText(string.format("%dK · %dD · %dF%s%s", kCnt, pdCnt + pveCnt, fCnt, trStr, prevTag))
+        end
+        return
+    end
+
+    -- Mode B: Continent / World map -> project per-zone Heat Bubbles via C_Map.GetMapRectOnMap
+    if (mapType == 1 or mapType == 2) and C_Map and C_Map.GetMapRectOnMap then
+        local byZoneMap = {}
+        local maxTotal = 1
+        for _, ev in ipairs(srcEvents) do
+            if ev.mapID then
+                local g = byZoneMap[ev.mapID]
+                if not g then
+                    g = { mapID = ev.mapID, zone = ev.zone or ("Map #" .. ev.mapID), kills = 0, pvpDeaths = 0, pveDeaths = 0, fights = 0, total = 0, recent = {} }
+                    byZoneMap[ev.mapID] = g
+                end
+                g.total = g.total + 1
+                if ev.kind == "PVP_KILL" then g.kills = g.kills + 1
+                elseif ev.kind == "PVP_DEATH" then g.pvpDeaths = g.pvpDeaths + 1
+                elseif ev.kind == "PVE_DEATH" then g.pveDeaths = g.pveDeaths + 1
+                elseif ev.kind == "PVP_FIGHT" then g.fights = g.fights + 1 end
+                table.insert(g.recent, ev)
+                if g.total > maxTotal then maxTotal = g.total end
+            end
+        end
+
+        local bIdx = 0
+        local totalShown = 0
+        for zMapID, g in pairs(byZoneMap) do
+            local okR, minX, maxX, minY, maxY = pcall(C_Map.GetMapRectOnMap, zMapID, viewedMapID)
+            if okR and type(minX) == "number" and type(maxX) == "number" and type(minY) == "number" and type(maxY) == "number" and maxX > minX and maxY > minY then
+                bIdx = bIdx + 1
+                totalShown = totalShown + g.total
+                local cx = (minX + maxX) * 0.5
+                local cy = (minY + maxY) * 0.5
+                local bub = mapBubbles[bIdx]
+                if not bub then
+                    bub = CreateFrame("Button", nil, mapOverlay, "BackdropTemplate")
+                    bub:EnableMouse(true)
+                    local txt = bub:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+                    txt:SetPoint("CENTER")
+                    txt:SetFont(STANDARD_TEXT_FONT, 10, "OUTLINE")
+                    bub._txt = txt
+                    mapBubbles[bIdx] = bub
+                end
+
+                local ratio = g.total / math.max(1, maxTotal)
+                local sz = math.floor(26 + (ratio * 28) + 0.5)
+                bub:SetSize(sz, sz)
+                bub:ClearAllPoints()
+                bub:SetPoint("CENTER", mapOverlay, "TOPLEFT", cx * cw, -(cy * ch))
+                bub:SetFrameLevel(2525)
+
+                local deaths = g.pvpDeaths + g.pveDeaths
+                local fill, border, txtCol
+                if mode == "DEATHS" then
+                    fill = (g.pvpDeaths > 0) and { 0.85, 0.14, 0.14, 0.42 } or { 0.55, 0.62, 0.72, 0.38 }
+                    border = (g.pvpDeaths > 0) and COLORS.danger or COLORS.muted
+                    txtCol = (g.pvpDeaths > 0) and { 1.0, 0.45, 0.45 } or COLORS.text
+                elseif mode == "PVP" then
+                    if g.kills >= g.pvpDeaths and g.kills > 0 then
+                        fill, border, txtCol = { 0.12, 0.68, 0.46, 0.40 }, COLORS.emerald, COLORS.emerald
+                    elseif g.pvpDeaths > 0 then
+                        fill, border, txtCol = { 0.85, 0.14, 0.14, 0.42 }, COLORS.danger, { 1.0, 0.45, 0.45 }
+                    else
+                        fill, border, txtCol = { 0.85, 0.54, 0.04, 0.40 }, COLORS.amber, COLORS.amber
+                    end
+                else
+                    if deaths > g.kills and deaths > g.fights then
+                        fill, border, txtCol = { 0.85, 0.14, 0.14, 0.40 }, COLORS.danger, { 1.0, 0.45, 0.45 }
+                    elseif g.kills >= g.fights and g.kills > 0 then
+                        fill, border, txtCol = { 0.12, 0.68, 0.46, 0.38 }, COLORS.emerald, COLORS.emerald
+                    else
+                        fill, border, txtCol = { 0.85, 0.54, 0.04, 0.38 }, COLORS.amber, COLORS.amber
+                    end
+                end
+                styleBox(bub, fill, border)
+                bub._txt:SetTextColor(txtCol[1], txtCol[2], txtCol[3], 1)
+                if mode == "DEATHS" then
+                    bub._txt:SetText(tostring(deaths) .. "D")
+                elseif mode == "PVP" then
+                    bub._txt:SetText(tostring(g.kills + g.pvpDeaths + g.fights))
+                else
+                    bub._txt:SetText(tostring(g.total))
+                end
+
+                bub:SetScript("OnEnter", function(self)
+                    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                    GameTooltip:AddLine(g.zone .. " — Vigilance Heatmap", 0.22, 0.74, 0.97)
+                    GameTooltip:AddDoubleLine("World PvP Kills:", tostring(g.kills), 0.75, 0.82, 0.90, 0.20, 0.83, 0.60)
+                    GameTooltip:AddDoubleLine("World PvP Deaths:", tostring(g.pvpDeaths), 0.75, 0.82, 0.90, 1.00, 0.25, 0.25)
+                    GameTooltip:AddDoubleLine("PvE Deaths:", tostring(g.pveDeaths), 0.75, 0.82, 0.90, 0.72, 0.78, 0.86)
+                    GameTooltip:AddDoubleLine("PvP Skirmishes:", tostring(g.fights), 0.75, 0.82, 0.90, 0.96, 0.62, 0.04)
+                    local tr = trafficByZone[g.zone]
+                    if tr then
+                        GameTooltip:AddDoubleLine("Enemy Traffic:", string.format("%.1f enemies/hr (%d seen)", tr.ratePerHr or 0, tr.totalEnemies or 0),
+                            0.75, 0.82, 0.90, 0.22, 0.74, 0.97)
+                    end
+                    if #g.recent > 0 then
+                        GameTooltip:AddLine(" ")
+                        GameTooltip:AddLine("Recent Events:", 0.58, 0.64, 0.72)
+                        for rIdx = #g.recent, math.max(1, #g.recent - 3), -1 do
+                            local re = g.recent[rIdx]
+                            local tag = (re.kind == "PVP_KILL" and "Kill") or (re.kind == "PVP_DEATH" and "PvP Death") or (re.kind == "PVE_DEATH" and "PvE Death") or "Skirmish"
+                            local detail = re.who and (tag .. " vs " .. re.who) or tag
+                            GameTooltip:AddDoubleLine("  " .. detail, formatAgo(re.t), 0.85, 0.90, 0.95, 0.58, 0.64, 0.72)
+                        end
+                    end
+                    GameTooltip:AddLine(" ")
+                    GameTooltip:AddLine("Click zone on map to zoom in for exact (x, y) pins.", 0.50, 0.58, 0.68, true)
+                    GameTooltip:Show()
+                end)
+                bub:SetScript("OnLeave", function() GameTooltip:Hide() end)
+                bub:SetScript("OnClick", function()
+                    if WorldMapFrame and WorldMapFrame.SetMapID then
+                        pcall(WorldMapFrame.SetMapID, WorldMapFrame, zMapID)
+                    end
+                end)
+                bub:Show()
+            end
+        end
+        if mapToolbar and mapToolbar._stat then
+            local prevTag = mapPreviewEvents and " [TEST]" or ""
+            mapToolbar._stat:SetText(string.format("%d zones · %d events%s", bIdx, totalShown, prevTag))
+        end
+    else
+        if mapToolbar and mapToolbar._stat then
+            mapToolbar._stat:SetText("0 events here")
+        end
+    end
+end
+
+local function hookWorldMap()
+    if mapHooked or not WorldMapFrame then return end
+    mapHooked = true
+    WorldMapFrame:HookScript("OnShow", function()
+        C_Timer.After(0.05, refreshMapOverlay)
+    end)
+    if hooksecurefunc and WorldMapFrame.OnMapChanged then
+        hooksecurefunc(WorldMapFrame, "OnMapChanged", function()
+            C_Timer.After(0.05, refreshMapOverlay)
+        end)
+    end
+end
+
+function VG.ToggleMapPreview()
+    if mapPreviewEvents then
+        mapPreviewEvents = nil
+        print("|cff38bdf8[Vigilance]|r Map preview cleared.")
+        if refreshMapOverlay then refreshMapOverlay() end
+        return
+    end
+    local mapID, px, py = getPlayerMapCoords()
+    mapID = mapID or 1455 -- Stranglethorn Vale fallback
+    px = px or 0.38
+    py = py or 0.32
+    local z = getCurrentZone()
+    local now = time()
+    local clamp = function(v) return math.max(0.08, math.min(0.92, v)) end
+    mapPreviewEvents = {
+        { t = now - 120,  kind = "PVP_KILL",  mapID = mapID, x = clamp(px + 0.04), y = clamp(py - 0.03), zone = z, who = "Kragthar Bloodfang", class = "Hunter", level = 36, myLvl = 35, char = "Vigil", isPreview = true },
+        { t = now - 360,  kind = "PVP_DEATH", mapID = mapID, x = clamp(px - 0.05), y = clamp(py + 0.04), zone = z, who = "Bwajamon Husher",    class = "Priest", level = 48, myLvl = 35, char = "Vigil", isPreview = true },
+        { t = now - 900,  kind = "PVE_DEATH", mapID = mapID, x = clamp(px + 0.02), y = clamp(py + 0.06), zone = z, myLvl = 35, char = "Vigil", isPreview = true },
+        { t = now - 1800, kind = "PVP_FIGHT", mapID = mapID, x = clamp(px - 0.03), y = clamp(py - 0.05), zone = z, who = "Keymaster Vinz",     class = "Warlock", level = 37, myLvl = 35, char = "Vigil", isPreview = true },
+        -- Extra sample zones so zooming out to Continent shows multi-zone heat bubbles!
+        { t = now - 2400, kind = "PVP_DEATH", mapID = 1441, x = 0.45, y = 0.52, zone = "Thousand Needles", who = "Bwajamon Husher", class = "Priest", level = 48, myLvl = 35, char = "Vigil", isPreview = true },
+        { t = now - 2600, kind = "PVP_KILL",  mapID = 1441, x = 0.50, y = 0.55, zone = "Thousand Needles", who = "Shadow Priest",   class = "Priest", level = 33, myLvl = 35, char = "Vigil", isPreview = true },
+        { t = now - 3200, kind = "PVP_FIGHT", mapID = 1446, x = 0.51, y = 0.29, zone = "Tanaris",          who = "Dr Freeze",       class = "Mage",   level = 45, myLvl = 35, char = "Vigil", isPreview = true },
+        { t = now - 3600, kind = "PVP_KILL",  mapID = 1431, x = 0.61, y = 0.44, zone = "Duskwood",         who = "Stabbinz Quick",  class = "Rogue",  level = 30, myLvl = 30, char = "Vigil", isPreview = true },
+    }
+    print("|cff38bdf8[Vigilance]|r Map preview ON — press M to see zone pins & right-click to zoom out for continent heat bubbles! Run /vig maptest again to clear.")
+    if refreshMapOverlay then refreshMapOverlay() end
+end
+
+getCombinedTrafficZones = function()
+    local merged = {}
+    local function addTable(src)
+        if type(src) ~= "table" then return end
+        for zone, hours in pairs(src) do
+            if type(zone) == "string" and type(hours) == "table" then
+                local mz = merged[zone]
+                if not mz then mz = {}; merged[zone] = mz end
+                for hr, b in pairs(hours) do
+                    local hNum = tonumber(hr)
+                    if hNum and hNum >= 0 and hNum <= 23 and type(b) == "table" then
+                        local mb = mz[hNum]
+                        if not mb then mb = { m = 0, e = 0 }; mz[hNum] = mb end
+                        mb.m = mb.m + (tonumber(b.m) or 0)
+                        mb.e = mb.e + (tonumber(b.e) or 0)
+                    end
+                end
+            end
+        end
+    end
+    addTable(VG.db and VG.db.traffic)
+    addTable(sessionTraffic)
+
+    local list = {}
+    for zone, hours in pairs(merged) do
+        local totM, totE = 0, 0
+        local blocks = {
+            Night = { m = 0, e = 0 }, -- 00-05
+            Morn  = { m = 0, e = 0 }, -- 06-11
+            Aftn  = { m = 0, e = 0 }, -- 12-17
+            Prime = { m = 0, e = 0 }, -- 18-23
+        }
+        local peakHr, peakRate = nil, -1
+        local quietHr, quietRate = nil, 1e9
+        for hr = 0, 23 do
+            local b = hours[hr]
+            if b and (b.m > 0 or b.e > 0) then
+                local effM = math.max(1, b.m)
+                totM = totM + effM
+                totE = totE + b.e
+                local bk = (hr < 6) and blocks.Night or ((hr < 12) and blocks.Morn or ((hr < 18) and blocks.Aftn or blocks.Prime))
+                bk.m = bk.m + effM
+                bk.e = bk.e + b.e
+                local rate = (b.e / effM) * 60
+                if effM >= 3 then
+                    if rate > peakRate then peakRate = rate; peakHr = hr end
+                    if rate < quietRate then quietRate = rate; quietHr = hr end
+                end
+            end
+        end
+        if totM > 0 then
+            table.insert(list, {
+                zone = zone,
+                totalMins = totM,
+                totalEnemies = totE,
+                ratePerHr = (totE / totM) * 60,
+                blocks = blocks,
+                hours = hours,
+                peakHr = peakHr,
+                peakRate = (peakRate >= 0) and peakRate or nil,
+                quietHr = quietHr,
+                quietRate = (quietRate < 1e8) and quietRate or nil,
+            })
+        end
+    end
+    table.sort(list, function(a, b)
+        if a.ratePerHr ~= b.ratePerHr then return a.ratePerHr > b.ratePerHr end
+        if a.totalEnemies ~= b.totalEnemies then return a.totalEnemies > b.totalEnemies end
+        return a.totalMins > b.totalMins
+    end)
+    return list
+end
+
+-- =========================================================================
+-- GRUDGE BOOK & ENCOUNTER MEMORY HELPERS
+-- =========================================================================
+local function getStanding(name, guild)
+    if not VG.db then return nil, nil, nil end
+    local nk = normKey(name)
+    if nk ~= "" and VG.db.grudges[nk] then
+        local g = VG.db.grudges[nk]
+        return g.tag, g.note, "PLAYER"
+    end
+    local gk = normKey(guild)
+    if gk ~= "" and VG.db.guildGrudges[gk] then
+        local g = VG.db.guildGrudges[gk]
+        return g.tag, g.note, "GUILD"
+    end
+    return nil, nil, nil
+end
+
+local function pruneSeenHistory()
+    if not VG.db or type(VG.db.seen) ~= "table" then return end
+    local list = {}
+    for k, v in pairs(VG.db.seen) do
+        if type(v) == "table" then
+            table.insert(list, { k = k, t = v.lastSeen or 0 })
+        end
+    end
+    if #list <= MAX_SEEN_ENTRIES then return end
+    table.sort(list, function(a, b) return a.t > b.t end)
+    for i = MAX_SEEN_ENTRIES + 1, #list do
+        local key = list[i].k
+        -- Never prune players who are in the Grudge Book
+        if not (VG.db.grudges and VG.db.grudges[key]) then
+            VG.db.seen[key] = nil
+        end
+    end
+end
+
+local function recordEncounter(name, level, classLabel, guild)
+    if not VG.db or type(VG.db.seen) ~= "table" then return nil end
+    local nk = normKey(name)
+    if nk == "" then return nil end
+    local now = time()
+    local zone = getCurrentZone()
+    local rec = VG.db.seen[nk]
+    if type(rec) ~= "table" then
+        rec = {
+            name = name,
+            guild = guild or "",
+            level = level,
+            classLabel = classLabel or "",
+            zone = zone,
+            prevZone = nil,
+            prevLevel = nil,
+            count = 1,
+            firstSeen = now,
+            lastSeen = now,
+        }
+        VG.db.seen[nk] = rec
+        pruneSeenHistory()
+        return rec
+    end
+
+    local isNewEncounter = ((now - (rec.lastSeen or 0)) >= ENCOUNTER_GAP) or (rec.zone and rec.zone ~= zone)
+    if isNewEncounter then
+        if rec.zone and rec.zone ~= "" and rec.zone ~= zone then
+            rec.prevZone = rec.zone
+        end
+        if rec.level and level and rec.level ~= level then
+            rec.prevLevel = rec.level
+        end
+        rec.count = (rec.count or 1) + 1
+    end
+    rec.name = name
+    if guild and guild ~= "" then rec.guild = guild end
+    if level and level > 0 then rec.level = level end
+    if classLabel and classLabel ~= "" then rec.classLabel = classLabel end
+    rec.zone = zone
+    rec.lastSeen = now
+    return rec
+end
+
+local function setPlayerGrudge(name, tag, note, classLabel, guild)
+    if not VG.db then return end
+    local nk = normKey(name)
+    if nk == "" then return end
+    if not tag or tag == "" then
+        VG.db.grudges[nk] = nil
+        print("|cff38bdf8[Vigilance]|r Cleared Grudge Book tag for " .. tostring(name) .. ".")
+        return
+    end
+    local seenRec = VG.db.seen and VG.db.seen[nk]
+    VG.db.grudges[nk] = {
+        name = name,
+        tag = tag,
+        note = (note and note ~= "") and note or "",
+        classLabel = classLabel or (seenRec and seenRec.classLabel) or "",
+        guild = guild or (seenRec and seenRec.guild) or "",
+        addedAt = time(),
+    }
+    local hex = (tag == "RIVAL") and "|cffffd700" or "|cff38bdf8"
+    local noteStr = (note and note ~= "") and (" — \"" .. note .. "\"") or ""
+    print(string.format("|cff38bdf8[Vigilance]|r Marked %s as %s%s|r%s.", tostring(name), hex, tag, noteStr))
+end
+
+local function setGuildGrudge(guild, tag, note)
+    if not VG.db then return end
+    local gk = normKey(guild)
+    if gk == "" then return end
+    if not tag or tag == "" then
+        VG.db.guildGrudges[gk] = nil
+        print("|cff38bdf8[Vigilance]|r Cleared Grudge Book tag for <" .. tostring(guild) .. ">.")
+        return
+    end
+    VG.db.guildGrudges[gk] = {
+        guild = guild,
+        tag = tag,
+        note = (note and note ~= "") and note or "",
+        addedAt = time(),
+    }
+    local hex = (tag == "RIVAL") and "|cffffd700" or "|cff38bdf8"
+    local noteStr = (note and note ~= "") and (" — \"" .. note .. "\"") or ""
+    print(string.format("|cff38bdf8[Vigilance]|r Marked guild <%s> as %s%s|r%s.", tostring(guild), hex, tag, noteStr))
+end
+
+-- =========================================================================
+-- 1. NEARBY ENEMY THREAT BANNER (World PvP Nameplate + Mouseover/Target)
+-- =========================================================================
+local threats = {}           -- [key] = threat record
+local engaged = {}           -- [key] = recently engaged living enemy players (for zero-CLEU kill log)
+local lastPingByKey = {}     -- [key] = timestamp
+local lastTargetPingByKey = {}
+local lastSpottedEnemy = nil -- fallback target for `/vig rival` right after spotting someone
+local lastAggressor = nil    -- last enemy targeting you (for Last Aggressor death prompt)
+local aggPromptFrame = nil
+local previewActive = false
+local threatFrame = nil
+
+local refreshBookFrame -- forward declaration
+
+local function buildThreatFrame()
+    if threatFrame then return threatFrame end
+    local f = CreateFrame("Frame", "VigilanceThreatFrame", UIParent, "BackdropTemplate")
+    f:SetSize(410, 62)
+    local pos = (VG.db and VG.db.threatPos) or { point = "TOP", x = 0, y = -110 }
+    f:SetPoint(pos.point or "TOP", UIParent, pos.point or "TOP", pos.x or 0, pos.y or -110)
+    f:SetFrameStrata("HIGH")
+    f:SetToplevel(true)
+    f:SetClampedToScreen(true)
+    f:EnableMouse(true)
+    f:SetMovable(true)
+    f:RegisterForDrag("LeftButton")
+    f:SetScript("OnDragStart", function(self)
+        if IsShiftKeyDown() then
+            self._dragging = true
+            self:StartMoving()
+        end
+    end)
+    f:SetScript("OnDragStop", function(self)
+        if self._dragging then
+            self._dragging = false
+            self:StopMovingOrSizing()
+            local pt, _, _, x, y = self:GetPoint()
+            if VG.db then
+                VG.db.threatPos = { point = pt, x = math.floor(x + 0.5), y = math.floor(y + 0.5) }
+            end
+        end
+    end)
+    styleBox(f, COLORS.bg, COLORS.crimson)
+
+    local hdr = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    hdr:SetPoint("TOPLEFT", 10, -7)
+    hdr:SetFont(STANDARD_TEXT_FONT, 11, "OUTLINE")
+    hdr:SetTextColor(COLORS.crimson[1], COLORS.crimson[2], COLORS.crimson[3], 1)
+    f._hdr = hdr
+
+    local closeBtn = CreateFrame("Button", nil, f)
+    closeBtn:SetSize(16, 16)
+    closeBtn:SetPoint("TOPRIGHT", -4, -4)
+    local ct = closeBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    ct:SetPoint("CENTER")
+    ct:SetTextColor(COLORS.muted[1], COLORS.muted[2], COLORS.muted[3], 1)
+    ct:SetText("×")
+    closeBtn:SetScript("OnClick", function()
+        previewActive = false
+        threats = {}
+        f:Hide()
+    end)
+
+    local bookBtn = makeButton(f, "Book", 40, 16, function()
+        VG.ToggleBook()
+    end)
+    bookBtn:SetPoint("TOPRIGHT", -24, -4)
+
+    local hint = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    hint:SetPoint("RIGHT", bookBtn, "LEFT", -8, 0)
+    hint:SetFont(STANDARD_TEXT_FONT, 9, "")
+    hint:SetTextColor(COLORS.muted[1], COLORS.muted[2], COLORS.muted[3], 0.85)
+    hint:SetText("Shift-Drag · R-Click: Tag")
+    f._hint = hint
+
+    f._rows = {}
+    for i = 1, 4 do
+        local rowBtn = CreateFrame("Button", nil, f)
+        rowBtn:SetHeight(17)
+        rowBtn:SetPoint("TOPLEFT", 8, -24 - (i - 1) * 18)
+        rowBtn:SetPoint("TOPRIGHT", -8, -24 - (i - 1) * 18)
+        rowBtn:RegisterForClicks("RightButtonUp")
+        local fs = rowBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        fs:SetAllPoints(rowBtn)
+        fs:SetJustifyH("LEFT")
+        fs:SetWordWrap(false)
+        fs:SetFont(STANDARD_TEXT_FONT, 10, "")
+        rowBtn._text = fs
+        rowBtn:Hide()
+        f._rows[i] = rowBtn
+    end
+
+    f:Hide()
+    threatFrame = f
+    return f
+end
+
+local function renderThreats()
+    local f = buildThreatFrame()
+    local now = time()
+    local active = {}
+    for k, rec in pairs(threats) do
+        if (not previewActive) and (now - (rec.seenAt or 0)) > THREAT_TTL then
+            threats[k] = nil
+        else
+            -- Refresh live standing in case user tagged Rival/Truce while visible
+            local tag, note, src = getStanding(rec.name, rec.guild)
+            rec.standing = tag
+            rec.grudgeNote = note
+            rec.grudgeSrc = src
+            table.insert(active, rec)
+        end
+    end
+
+    if #active == 0 then
+        f:Hide()
+        return
+    end
+
+    table.sort(active, function(a, b)
+        -- 1) Actively TARGETING YOU always tops the list
+        if (a.targetingYou and 1 or 0) ~= (b.targetingYou and 1 or 0) then
+            return a.targetingYou
+        end
+        -- 2) RIVAL next, TRUCE last
+        local sa = (a.standing == "RIVAL") and 0 or ((a.standing == "TRUCE") and 3 or 1)
+        local sb = (b.standing == "RIVAL") and 0 or ((b.standing == "TRUCE") and 3 or 1)
+        if sa ~= sb then return sa < sb end
+        -- 3) Matchup threat tier (MEAN -> SLOG -> GOOD)
+        local ta = TIER_ORDER[a.tier] or 2
+        local tb = TIER_ORDER[b.tier] or 2
+        if ta ~= tb then return ta < tb end
+        if (a.isSkull and 1 or 0) ~= (b.isSkull and 1 or 0) then
+            return a.isSkull
+        end
+        return (a.level or 0) > (b.level or 0)
+    end)
+
+    local top = active[1]
+    local bc
+    if top.targetingYou then
+        bc = COLORS.gold
+    elseif top.standing == "RIVAL" then
+        bc = COLORS.gold
+    elseif top.standing == "TRUCE" then
+        bc = COLORS.cyan
+    else
+        bc = TIER_COLOR[top.tier] or COLORS.crimson
+    end
+    styleBox(f, COLORS.bg, bc)
+    f._hdr:SetTextColor(bc[1], bc[2], bc[3], 1)
+
+    local prefix = previewActive and "PREVIEW · " or ""
+    local enemyFaction = (safeCall(UnitFactionGroup, "player") == "Horde") and "ALLIANCE" or "HORDE"
+    local hdrTxt = string.format("%s%s NEARBY (%d)", prefix, enemyFaction, #active)
+    local isUrgent = top.targetingYou or (top.standing == "RIVAL") or top.isRun
+    if top.targetingYou then
+        local runTag = top.isRun and " [RUN]" or ""
+        hdrTxt = prefix .. "TARGETING YOU!" .. runTag .. " · " .. enemyFaction .. " (" .. #active .. ")"
+    elseif top.standing == "RIVAL" then
+        local runTag = top.isRun and " [RUN]" or ""
+        hdrTxt = prefix .. "RIVAL SPOTTED!" .. runTag .. " · " .. enemyFaction .. " (" .. #active .. ")"
+    elseif top.isRun then
+        hdrTxt = prefix .. "RUN! · HIGH-LEVEL " .. enemyFaction .. " (" .. #active .. ")"
+    end
+    f._hdr:SetText(hdrTxt)
+    if f._hint then f._hint:SetShown(not isUrgent) end
+
+    local shown = math.min(4, #active)
+    for i = 1, 4 do
+        local rb = f._rows[i]
+        if i <= shown then
+            local rec = active[i]
+            local badge
+            if rec.targetingYou then
+                badge = rec.isRun and "|cffffd700[TGT YOU!]|r |cffff2a2a[RUN]|r" or "|cffffd700[TGT YOU!]|r"
+            elseif rec.standing == "RIVAL" then
+                badge = rec.isRun and "|cffffd700[RIVAL]|r |cffff2a2a[RUN]|r" or "|cffffd700[RIVAL]|r"
+            elseif rec.standing == "TRUCE" then
+                badge = "|cff38bdf8[TRUCE]|r"
+            elseif rec.isRun then
+                badge = "|cffff2a2a[RUN]|r"
+            else
+                badge = (TIER_HEX[rec.tier] or "|cfff59e0b") .. "[" .. tostring(rec.tier) .. "]|r"
+            end
+
+            local lvlStr = rec.isSkull and "|cffff2a2a?? SKULL|r" or ("L" .. tostring(rec.level or "?"))
+            local twinkTag = (rec.isTwink and rec.hpPctAbove)
+                and string.format(" |cffd946ef[TWINK +%.0f%%]|r", rec.hpPctAbove) or ""
+            local tail
+            if rec.standing == "RIVAL" and rec.grudgeNote and rec.grudgeNote ~= "" then
+                tail = "|cffffd700" .. rec.grudgeNote .. "|r"
+            elseif rec.standing == "TRUCE" and rec.grudgeNote and rec.grudgeNote ~= "" then
+                tail = "|cff38bdf8" .. rec.grudgeNote .. "|r"
+            elseif rec.seenCount and rec.seenCount > 1 then
+                local prevInfo = rec.prevZone and (" · " .. rec.prevZone) or ""
+                tail = string.format("|cff94a3b8%s · Seen %dx%s|r", rec.note or "", rec.seenCount, prevInfo)
+            else
+                tail = "|cff94a3b8" .. tostring(rec.note or "") .. "|r"
+            end
+
+            rb._text:SetText(string.format("%s %s%s  (%s %s)  · %s",
+                badge, rec.name or "Enemy", twinkTag, lvlStr, rec.classLabel or "?", tail))
+            rb:SetScript("OnEnter", function(self)
+                GameTooltip:SetOwner(self, "ANCHOR_BOTTOMLEFT")
+                GameTooltip:AddLine(tostring(rec.name or "Enemy"), 0.22, 0.74, 0.97)
+                if rec.guild and rec.guild ~= "" then
+                    GameTooltip:AddLine("<" .. rec.guild .. ">", 0.58, 0.64, 0.72)
+                end
+                local lTxt = rec.isSkull and "?? Skull" or ("Level " .. tostring(rec.level or "?"))
+                local tierLabel = rec.isRun and ("RUN / " .. tostring(rec.matchupTier or "MEAN")) or tostring(rec.tier)
+                local rc = TIER_COLOR[rec.tier] or bc
+                GameTooltip:AddDoubleLine(lTxt .. " " .. tostring(rec.classLabel or ""), tierLabel .. " · " .. tostring(rec.note or ""),
+                    0.89, 0.91, 0.94, rc[1], rc[2], rc[3])
+                if rec.isRun then
+                    local diffTxt = rec.isSkull and "?? Skull" or ("+" .. tostring(rec.lvlDiff or RUN_LEVEL_DIFF) .. " levels above you")
+                    GameTooltip:AddLine("RUN: " .. diffTxt .. " — disengage / mount up!", 1.00, 0.18, 0.18)
+                end
+                if rec.maxHP and rec.baseHP then
+                    local hr, hg, hb = rec.isTwink and 0.85 or 0.75, rec.isTwink and 0.27 or 0.82, rec.isTwink and 0.94 or 0.90
+                    local tNote = rec.isTwink and "  [TWINK ALERT!]" or ""
+                    GameTooltip:AddDoubleLine("Max HP vs Class Avg:",
+                        string.format("%s (%+.0f%% vs %s)%s", formatHP(rec.maxHP), rec.hpPctAbove or 0, formatHP(rec.baseHP), tNote),
+                        0.75, 0.82, 0.90, hr, hg, hb)
+                end
+                if rec.targetingYou then
+                    GameTooltip:AddLine("WARNING: Actively targeting you right now!", 1.00, 0.84, 0.00)
+                end
+                if rec.standing == "RIVAL" then
+                    local srcTag = (rec.grudgeSrc == "GUILD") and " (Guild Rival)" or ""
+                    GameTooltip:AddLine("Grudge Book: RIVAL" .. srcTag .. (rec.grudgeNote ~= "" and (" — " .. rec.grudgeNote) or ""), 1.00, 0.84, 0.00, true)
+                elseif rec.standing == "TRUCE" then
+                    local srcTag = (rec.grudgeSrc == "GUILD") and " (Guild Truce)" or ""
+                    GameTooltip:AddLine("Grudge Book: TRUCE" .. srcTag .. (rec.grudgeNote ~= "" and (" — " .. rec.grudgeNote) or ""), 0.22, 0.74, 0.97, true)
+                end
+                if rec.seenCount and rec.seenCount > 1 then
+                    local pz = rec.prevZone and (" (prev: " .. rec.prevZone .. (rec.prevLevel and (" L" .. rec.prevLevel) or "") .. ")") or ""
+                    GameTooltip:AddLine(string.format("Encounter History: Seen %dx%s", rec.seenCount, pz), 0.70, 0.78, 0.88, true)
+                end
+                if not previewActive then
+                    GameTooltip:AddLine("Right-Click: cycle RIVAL -> TRUCE -> Clear  ·  /vig rival <note>", 0.50, 0.58, 0.68)
+                end
+                GameTooltip:Show()
+            end)
+            rb:SetScript("OnLeave", function() GameTooltip:Hide() end)
+            rb:SetScript("OnClick", function(_, btn)
+                if btn == "RightButton" and not previewActive then
+                    local curTag = VG.db and VG.db.grudges and VG.db.grudges[normKey(rec.name)] and VG.db.grudges[normKey(rec.name)].tag
+                    if not curTag then
+                        setPlayerGrudge(rec.name, "RIVAL", "", rec.classLabel, rec.guild)
+                    elseif curTag == "RIVAL" then
+                        setPlayerGrudge(rec.name, "TRUCE", "", rec.classLabel, rec.guild)
+                    else
+                        setPlayerGrudge(rec.name, nil)
+                    end
+                    renderThreats()
+                    if refreshBookFrame then refreshBookFrame() end
+                end
+            end)
+            rb:Show()
+        else
+            rb:Hide()
+        end
+    end
+    f:SetHeight(28 + (shown * 18) + 6)
+    f:Show()
+end
+
+local function isUnitTargetingPlayer(unit)
+    if type(unit) ~= "string" or unit == "" then return false end
+    local tgt = unit .. "target"
+    local hit = safeCall(UnitIsUnit, tgt, "player")
+    return hit == true
+end
+
+-- =========================================================================
+-- WORLD PVP KILL LOG (Zero CLEU; exports cleanly via VigilanceDB.kills)
+-- =========================================================================
+local function isUnitFeignDeath(unit)
+    if type(UnitIsFeignDeath) ~= "function" then return false end
+    return safeCall(UnitIsFeignDeath, unit) == true
+end
+
+local function formatRelLevel(rel, isSkull)
+    if isSkull then return "??" end
+    if type(rel) ~= "number" then return "?" end
+    if rel > 0 then return "+" .. tostring(rel) end
+    if rel == 0 then return "=0" end
+    return tostring(rel)
+end
+
+local function recordWorldPvPKill(info)
+    if not VG.db or type(VG.db.kills) ~= "table" then return nil end
+    if isInBattleground() then return nil end
+    if type(info) ~= "table" or not info.victim or info.victim == "" then return nil end
+
+    local now = time()
+    local nk = normKey(info.victim)
+    local kills = VG.db.kills
+
+    -- Deduplicate/merge if both UNIT_HEALTH and CHAT_MSG_COMBAT_HONOR_GAIN fire for the same kill
+    for i = #kills, math.max(1, #kills - 8), -1 do
+        local prev = kills[i]
+        if type(prev) == "table" and (now - (prev.t or 0)) <= KILL_DEDUPE_WINDOW then
+            local pnk = normKey(prev.victim)
+            local same = (pnk == nk)
+                or (pnk:match("^([^%s]+)") == nk)
+                or (nk:match("^([^%s]+)") == pnk)
+            if same then
+                if info.hk then prev.hk = true end
+                if (not prev.level) and info.level then
+                    prev.level = info.level
+                    prev.isSkull = info.isSkull or false
+                    if prev.myLevel then prev.relLevel = info.level - prev.myLevel end
+                end
+                if (not prev.classLabel or prev.classLabel == "Unknown" or prev.classLabel == "") and info.classLabel and info.classLabel ~= "" then
+                    prev.classLabel = info.classLabel
+                    prev.classFile = info.classFile or prev.classFile
+                end
+                if (not prev.guild or prev.guild == "") and info.guild and info.guild ~= "" then
+                    prev.guild = info.guild
+                end
+                if info.note and info.note ~= "" and (not prev.note or prev.note == "") then
+                    prev.note = info.note
+                end
+                if refreshBookFrame then refreshBookFrame() end
+                return prev, false
+            end
+        end
+    end
+
+    local myLvl = info.myLevel or safeCall(UnitLevel, "player") or 1
+    local lvl = (type(info.level) == "number" and info.level > 0) and info.level or nil
+    local isSkull = info.isSkull and true or false
+    local rel = (lvl and myLvl) and (lvl - myLvl) or nil
+    local zone = (info.zone and info.zone ~= "") and info.zone or getCurrentZone()
+    local subZone = (info.subZone and info.subZone ~= "") and info.subZone or getCurrentSubZone()
+    local myName = getFullPlayerName("player") or safeCall(UnitName, "player") or "Player"
+    local standing = info.standing or getStanding(info.victim, info.guild) or ""
+    local m = getMatchup(info.classFile or info.classLabel)
+    local isRun = isSkull or (lvl and lvl >= (myLvl + RUN_LEVEL_DIFF)) or false
+
+    local entry = {
+        id         = string.format("%d:%s", now, nk),
+        t          = now,
+        victim     = info.victim,
+        guild      = info.guild or "",
+        classFile  = info.classFile or "",
+        classLabel = (info.classLabel and info.classLabel ~= "") and info.classLabel or m.label,
+        level      = lvl,
+        isSkull    = isSkull,
+        myLevel    = myLvl,
+        relLevel   = rel,
+        zone       = zone,
+        subZone    = subZone,
+        char       = myName,
+        tier       = isRun and "RUN" or (info.tier or m.tier),
+        isTwink    = info.isTwink and true or false,
+        hk         = info.hk and true or false,
+        standing   = standing,
+        note       = info.note or "",
+    }
+
+    table.insert(kills, entry)
+    while #kills > MAX_KILL_LOG do
+        table.remove(kills, 1)
+    end
+    recordMapEvent("PVP_KILL", entry.victim, entry.classLabel, entry.isSkull and -1 or entry.level)
+
+    -- Auto-increment W score if victim is a tagged RIVAL in Grudge Book
+    local rivalMsg = ""
+    local grec = VG.db.grudges and VG.db.grudges[nk]
+    if grec and grec.tag == "RIVAL" then
+        grec.wins = (grec.wins or 0) + 1
+        rivalMsg = string.format(" · |cffffd700RIVAL %dW-%dL|r", grec.wins or 0, grec.losses or 0)
+    end
+
+    local lvlStr = isSkull and "??" or ("L" .. tostring(lvl or "?"))
+    local relStr = formatRelLevel(rel, isSkull)
+    print(string.format("|cff34d399[Vigilance]|r Kill logged: |cffffffff%s|r (%s %s · %s vs your L%d) in %s%s",
+        entry.victim, lvlStr, entry.classLabel, relStr, myLvl, zone, rivalMsg))
+
+    if refreshBookFrame then refreshBookFrame() end
+    return entry, true
+end
+
+local function findBestEnemyMeta(rawName)
+    local nk = normKey(rawName)
+    if nk == "" then return nil end
+    local firstWord = nk:match("^([^%s]+)") or nk
+
+    local function pickFromTable(tbl, tsField)
+        if type(tbl) ~= "table" then return nil end
+        if tbl[nk] then return tbl[nk] end
+        local best, bestT = nil, -1
+        for k, v in pairs(tbl) do
+            if type(v) == "table" then
+                local kf = (type(k) == "string") and k:match("^([^%s]+)") or ""
+                if kf == firstWord then
+                    local t = v[tsField] or 0
+                    if t > bestT then
+                        best, bestT = v, t
+                    end
+                end
+            end
+        end
+        return best
+    end
+
+    return pickFromTable(engaged, "seenAliveAt")
+        or pickFromTable(threats, "seenAt")
+        or pickFromTable(VG.db and VG.db.seen, "lastSeen")
+end
+
+local function handleHonorGainChat(msg)
+    if isInBattleground() or type(msg) ~= "string" or msg == "" then return end
+    local rawName = msg:match("^(.+)%s+dies[,%.!]") or msg:match("^(.+)%s+dies%s")
+    if not rawName or rawName == "" then return end
+    rawName = rawName:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):match("^%s*(.-)%s*$")
+    if not rawName or rawName == "" then return end
+
+    local meta = findBestEnemyMeta(rawName)
+    local victimName = (meta and meta.name) or rawName
+    local nk = normKey(victimName)
+    local myLvl = safeCall(UnitLevel, "player") or 1
+
+    recordWorldPvPKill({
+        victim     = victimName,
+        guild      = meta and meta.guild or "",
+        classFile  = meta and meta.classFile or "",
+        classLabel = meta and meta.classLabel or "Unknown",
+        level      = meta and meta.level or nil,
+        isSkull    = meta and meta.isSkull or false,
+        myLevel    = myLvl,
+        zone       = (meta and meta.zone and meta.zone ~= "") and meta.zone or getCurrentZone(),
+        subZone    = getCurrentSubZone(),
+        tier       = meta and meta.tier or nil,
+        isTwink    = meta and meta.isTwink or false,
+        hk         = true,
+        standing   = meta and meta.standing or getStanding(victimName, meta and meta.guild),
+    })
+
+    engaged[nk] = nil
+    if threats[nk] then
+        threats[nk] = nil
+        renderThreats()
+    end
+end
+
+local function checkUnitDeathKill(unit)
+    if isInBattleground() or type(unit) ~= "string" or unit == "" then return end
+    if unit == "player" or unit == "pet" then return end
+    if not safeCall(UnitIsPlayer, unit) then return end
+    if not safeCall(UnitIsEnemy, "player", unit) then return end
+    if not safeCall(UnitIsDeadOrGhost, unit) then return end
+    if isUnitFeignDeath(unit) then return end
+
+    local name = getFullPlayerName(unit)
+    if not name or name == "" then return end
+    local nk = normKey(name)
+    local now = time()
+
+    -- Remove dead enemy from live radar right away
+    if threats[nk] then
+        threats[nk] = nil
+        renderThreats()
+    end
+
+    local eng = engaged[nk]
+    if not eng then return end
+    engaged[nk] = nil
+
+    if (now - (eng.seenAliveAt or 0)) > ENGAGED_TTL then return end
+    local inCombatNow = safeCall(UnitAffectingCombat, "player") == true
+    if not (eng.wasTarget or eng.wasTargetingYou or eng.inCombat or inCombatNow) then return end
+
+    local lvl = safeCall(UnitLevel, unit)
+    local classLoc, classFile = safeCall(UnitClass, unit)
+    local guildName = safeCall(GetGuildInfo, unit)
+    local isSkull = (lvl == -1) or eng.isSkull
+    local numLvl = (type(lvl) == "number" and lvl > 0) and lvl or eng.level
+
+    recordWorldPvPKill({
+        victim     = name,
+        guild      = guildName or eng.guild or "",
+        classFile  = classFile or eng.classFile or "",
+        classLabel = classLoc or eng.classLabel or "Unknown",
+        level      = numLvl,
+        isSkull    = isSkull,
+        myLevel    = safeCall(UnitLevel, "player") or eng.myLevel or 1,
+        zone       = getCurrentZone(),
+        subZone    = getCurrentSubZone(),
+        tier       = eng.tier,
+        isTwink    = eng.isTwink,
+        hk         = false,
+        standing   = eng.standing or getStanding(name, guildName or eng.guild),
+    })
+end
+
+local function inspectEnemyUnit(unit, isSweep)
+    if not VG.db or not VG.db.enabled then return end
+    if isInBattleground() then return end
+    if type(unit) ~= "string" or unit == "" then return end
+
+    local isPlayer = safeCall(UnitIsPlayer, unit)
+    if not isPlayer then return end
+    local isEnemy = safeCall(UnitIsEnemy, "player", unit)
+    if not isEnemy then return end
+    local isDead = safeCall(UnitIsDeadOrGhost, unit)
+    if isDead then
+        checkUnitDeathKill(unit)
+        return
+    end
+
+    local name = getFullPlayerName(unit)
+    local lvl = safeCall(UnitLevel, unit)
+    local classLoc, classFile = safeCall(UnitClass, unit)
+    local guildName = safeCall(GetGuildInfo, unit)
+    if not name or name == "" then return end
+
+    local standing, grudgeNote, grudgeSrc = getStanding(name, guildName)
+    local targetingYou = isUnitTargetingPlayer(unit)
+    local myLvl = safeCall(UnitLevel, "player") or 1
+    local isSkull = (lvl == -1)
+    local numLvl = (type(lvl) == "number" and lvl > 0) and lvl or nil
+    local key = normKey(name)
+    local now = time()
+
+    -- Always record lightweight encounter memory & hourly enemy traffic even on lower-level passersby
+    local seenRec = recordEncounter(name, numLvl, classLoc, guildName)
+    recordTrafficEnemy(name, getCurrentZone())
+
+    -- Always track live engagement BEFORE the HUD level filter so lower-level kills (e.g. L33 vs L35) still log accurately!
+    local inCombat = safeCall(UnitAffectingCombat, "player") == true
+    local curHP = safeCall(UnitHealth, unit)
+    local maxHPCheck = safeCall(UnitHealthMax, unit)
+    local wounded = (type(curHP) == "number" and type(maxHPCheck) == "number" and maxHPCheck > 0 and curHP < maxHPCheck)
+    if (unit == "target") or targetingYou or inCombat or wounded then
+        local mEng = getMatchup(classFile)
+        local prevEng = engaged[key]
+        local _, _, _, engTwink = evaluateTwinkHP(unit, classFile, numLvl)
+        engaged[key] = {
+            name            = name,
+            guild           = guildName or (prevEng and prevEng.guild) or (seenRec and seenRec.guild) or "",
+            level           = numLvl or (prevEng and prevEng.level),
+            isSkull         = isSkull,
+            classFile       = classFile or (prevEng and prevEng.classFile) or "",
+            classLabel      = classLoc or mEng.label,
+            tier            = (isSkull or (numLvl and numLvl >= (myLvl + RUN_LEVEL_DIFF))) and "RUN" or mEng.tier,
+            isTwink         = engTwink or (prevEng and prevEng.isTwink) or false,
+            standing        = standing,
+            myLevel         = myLvl,
+            zone            = getCurrentZone(),
+            seenAliveAt     = now,
+            wasTarget       = (unit == "target") or (prevEng and prevEng.wasTarget) or false,
+            wasTargetingYou = targetingYou or (prevEng and prevEng.wasTargetingYou) or false,
+            inCombat        = inCombat or (prevEng and prevEng.inCombat) or false,
+        }
+        -- Drop 1 skirmish pin per enemy per 2-minute window during live PvP combat
+        if inCombat and (targetingYou or unit == "target" or wounded) then
+            local lastF = lastFightPinByKey[key] or 0
+            if (now - lastF) >= FIGHT_PIN_COOLDOWN then
+                lastFightPinByKey[key] = now
+                recordMapEvent("PVP_FIGHT", name, classLoc or mEng.label, isSkull and -1 or numLvl)
+            end
+        end
+    end
+
+    -- RIVALs and anyone actively TARGETING YOU always bypass the level floor
+    local bypassLevel = (standing == "RIVAL") or targetingYou
+    if (not bypassLevel) and VG.db.onlyAtOrAbove and (not isSkull) and numLvl and numLvl < myLvl then
+        return
+    end
+
+    if previewActive then
+        threats = {}
+        previewActive = false
+    end
+
+    local maxHP, baseHP, hpPctAbove, isTwink = evaluateTwinkHP(unit, classFile, numLvl)
+    local isRun = isSkull or (numLvl and numLvl >= (myLvl + RUN_LEVEL_DIFF)) or false
+    local lvlDiff = numLvl and (numLvl - myLvl) or nil
+    local m = getMatchup(classFile)
+    local prev = threats[key]
+    local isNew = (prev == nil)
+    local newlyTargeting = targetingYou and (not prev or not prev.targetingYou)
+
+    local rec = {
+        name = name,
+        guild = guildName or (seenRec and seenRec.guild) or "",
+        level = (type(lvl) == "number" and lvl > 0) and lvl or nil,
+        lvlDiff = lvlDiff,
+        isSkull = isSkull,
+        isRun = isRun,
+        classFile = classFile or "",
+        classLabel = classLoc or m.label,
+        matchupTier = m.tier,
+        tier = isRun and "RUN" or m.tier,
+        note = m.note,
+        standing = standing,
+        grudgeNote = grudgeNote,
+        grudgeSrc = grudgeSrc,
+        targetingYou = targetingYou,
+        maxHP = maxHP,
+        baseHP = baseHP,
+        hpPctAbove = hpPctAbove,
+        isTwink = isTwink,
+        seenCount = (seenRec and seenRec.count) or 1,
+        prevZone = seenRec and seenRec.prevZone or nil,
+        prevLevel = seenRec and seenRec.prevLevel or nil,
+        seenAt = now,
+    }
+    threats[key] = rec
+    lastSpottedEnemy = rec
+    if targetingYou or unit == "target" then
+        lastAggressor = {
+            name = rec.name,
+            guild = rec.guild,
+            level = rec.level,
+            isSkull = rec.isSkull,
+            classLabel = rec.classLabel,
+            tier = rec.tier,
+            zone = getCurrentZone(),
+            t = now,
+        }
+    end
+
+    -- Sound alerts: silent for TRUCE (unless they target you!), sharp chime for TARGETING YOU / RIVAL / RUN / TWINK / MEAN
+    if VG.db.sound then
+        if newlyTargeting and (now - (lastTargetPingByKey[key] or 0)) >= 8 then
+            lastTargetPingByKey[key] = now
+            if PlaySound and SOUNDKIT then
+                pcall(PlaySound, SOUNDKIT.READY_CHECK or 8960, "Master")
+            end
+        elseif standing ~= "TRUCE" and (not isSweep or isNew) and (isNew or (now - (lastPingByKey[key] or 0)) >= SOUND_COOLDOWN) then
+            lastPingByKey[key] = now
+            if PlaySound and SOUNDKIT then
+                local highPri = (standing == "RIVAL") or isRun or isTwink or (m.tier == "MEAN")
+                local kit = highPri and (SOUNDKIT.READY_CHECK or 8960) or (SOUNDKIT.IG_QUEST_LIST_OPEN or 875)
+                pcall(PlaySound, kit, "Master")
+            end
+        end
+    end
+
+    renderThreats()
+end
+
+-- =========================================================================
+-- LAST AGGRESSOR DEATH PROMPT (Zero CLEU; tracks last enemy targeting you)
+-- =========================================================================
+local function showLastAggressorPrompt(agg)
+    if not agg or not agg.name then return end
+    if not aggPromptFrame then
+        local f = CreateFrame("Frame", "VigilanceAggressorFrame", UIParent, "BackdropTemplate")
+        f:SetSize(340, 68)
+        f:SetPoint("TOP", UIParent, "TOP", 0, -195)
+        f:SetFrameStrata("DIALOG")
+        f:SetClampedToScreen(true)
+        f:EnableMouse(true)
+        f:SetMovable(true)
+        f:RegisterForDrag("LeftButton")
+        f:SetScript("OnDragStart", f.StartMoving)
+        f:SetScript("OnDragStop", f.StopMovingOrSizing)
+        styleBox(f, COLORS.bg, COLORS.gold)
+
+        local hdr = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        hdr:SetPoint("TOPLEFT", 10, -7)
+        hdr:SetFont(STANDARD_TEXT_FONT, 10, "OUTLINE")
+        hdr:SetTextColor(COLORS.gold[1], COLORS.gold[2], COLORS.gold[3], 1)
+        f._hdr = hdr
+
+        local sub = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        sub:SetPoint("TOPLEFT", 10, -23)
+        sub:SetPoint("RIGHT", -10, 0)
+        sub:SetJustifyH("LEFT")
+        sub:SetFont(STANDARD_TEXT_FONT, 10, "")
+        sub:SetTextColor(COLORS.text[1], COLORS.text[2], COLORS.text[3], 1)
+        f._sub = sub
+
+        local btnRival = makeButton(f, "+ Mark Rival & Log Loss", 148, 20, nil)
+        btnRival:SetPoint("BOTTOMLEFT", 10, 8)
+        btnRival:SetActive(true)
+        f._btnRival = btnRival
+
+        local btnDismiss = makeButton(f, "Dismiss", 62, 20, function() f:Hide() end)
+        btnDismiss:SetPoint("LEFT", btnRival, "RIGHT", 6, 0)
+
+        local closeBtn = makeButton(f, "×", 18, 18, function() f:Hide() end)
+        closeBtn:SetPoint("TOPRIGHT", -5, -5)
+
+        aggPromptFrame = f
+    end
+
+    local f = aggPromptFrame
+    local nk = normKey(agg.name)
+    local existing = VG.db and VG.db.grudges and VG.db.grudges[nk]
+    local lvlTxt = agg.isSkull and "?? Skull" or (agg.level and ("L" .. agg.level) or "")
+    f._hdr:SetText("VIGILANCE // LAST AGGRESSOR")
+    f._sub:SetText(string.format("%s (%s %s) · %s", agg.name, lvlTxt, agg.classLabel or "Enemy", agg.zone or getCurrentZone()))
+    if existing and existing.tag == "RIVAL" then
+        f._btnRival._label:SetText("Log Loss (+1 L)")
+    else
+        f._btnRival._label:SetText("+ Mark Rival & Log Loss")
+    end
+    f._btnRival:SetScript("OnClick", function()
+        if not (existing and existing.tag == "RIVAL") then
+            setPlayerGrudge(agg.name, "RIVAL", "Jumped me in " .. (agg.zone or getCurrentZone()), agg.classLabel, agg.guild)
+        end
+        local rec = VG.db and VG.db.grudges and VG.db.grudges[nk]
+        if rec then
+            rec.losses = (rec.losses or 0) + 1
+            print(string.format("|cff38bdf8[Vigilance]|r Score vs %s: %dW-%dL", agg.name, rec.wins or 0, rec.losses or 0))
+        end
+        renderThreats()
+        if refreshBookFrame then refreshBookFrame() end
+        f:Hide()
+    end)
+    f:Show()
+    print(string.format("|cffffd700[Vigilance]|r Last Aggressor: %s (%s %s) in %s.",
+        agg.name, lvlTxt, agg.classLabel or "Enemy", agg.zone or getCurrentZone()))
+end
+
+local function sweepVisibleNameplates()
+    if not VG.db or not VG.db.enabled or isInBattleground() then return end
+    if not C_NamePlate or not C_NamePlate.GetNamePlates then return end
+    local ok, plates = pcall(C_NamePlate.GetNamePlates)
+    if not ok or type(plates) ~= "table" then return end
+    for _, plate in ipairs(plates) do
+        local u = plate and (plate.namePlateUnitToken or (plate.UnitFrame and plate.UnitFrame.unit))
+        if type(u) == "string" and u ~= "" then
+            inspectEnemyUnit(u, true)
+        end
+    end
+end
+
+-- =========================================================================
+-- 2. GRUDGE BOOK, KILL LOG, TRAFFIC & ENCOUNTER HISTORY (/vig book)
+-- =========================================================================
+local bookFrame = nil
+local bookTab = "GRUDGES" -- GRUDGES | KILLS | TRAFFIC | HISTORY
+
+local function buildBookFrame()
+    if bookFrame then return bookFrame end
+    local f = CreateFrame("Frame", "VigilanceBookFrame", UIParent, "BackdropTemplate")
+    f:SetSize(524, 356)
+    f:SetPoint("CENTER", UIParent, "CENTER", 0, 20)
+    f:SetFrameStrata("HIGH")
+    f:SetToplevel(true)
+    f:SetClampedToScreen(true)
+    f:EnableMouse(true)
+    f:SetMovable(true)
+    f:RegisterForDrag("LeftButton")
+    f:SetScript("OnDragStart", f.StartMoving)
+    f:SetScript("OnDragStop", f.StopMovingOrSizing)
+    styleBox(f, COLORS.bg, COLORS.cyan)
+    tinsert(UISpecialFrames, "VigilanceBookFrame")
+
+    local hdr = CreateFrame("Frame", nil, f, "BackdropTemplate")
+    hdr:SetHeight(28)
+    hdr:SetPoint("TOPLEFT", 1, -1)
+    hdr:SetPoint("TOPRIGHT", -1, -1)
+    styleBox(hdr, COLORS.panel, COLORS.border)
+
+    local title = hdr:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    title:SetPoint("LEFT", 10, 0)
+    title:SetFont(STANDARD_TEXT_FONT, 11, "OUTLINE")
+    title:SetTextColor(COLORS.cyan[1], COLORS.cyan[2], COLORS.cyan[3], 1)
+    title:SetText("VIGILANCE  |cff64748b// GRUDGE BOOK & WORLD PVP LOG|r")
+
+    local closeBtn = makeButton(hdr, "×", 20, 18, function() f:Hide() end)
+    closeBtn:SetPoint("RIGHT", -5, 0)
+
+    local tabGrudges = makeButton(f, "RIVALS & TRUCES", 106, 20, function()
+        bookTab = "GRUDGES"
+        refreshBookFrame()
+    end)
+    tabGrudges:SetPoint("TOPLEFT", 10, -36)
+    f._tabGrudges = tabGrudges
+
+    local tabKills = makeButton(f, "KILL LOG", 82, 20, function()
+        bookTab = "KILLS"
+        refreshBookFrame()
+    end)
+    tabKills:SetPoint("LEFT", tabGrudges, "RIGHT", 4, 0)
+    f._tabKills = tabKills
+
+    local tabTraffic = makeButton(f, "TRAFFIC", 64, 20, function()
+        bookTab = "TRAFFIC"
+        refreshBookFrame()
+    end)
+    tabTraffic:SetPoint("LEFT", tabKills, "RIGHT", 4, 0)
+    f._tabTraffic = tabTraffic
+
+    local tabHist = makeButton(f, "ENCOUNTER LOG", 96, 20, function()
+        bookTab = "HISTORY"
+        refreshBookFrame()
+    end)
+    tabHist:SetPoint("LEFT", tabTraffic, "RIGHT", 4, 0)
+    f._tabHist = tabHist
+
+    local helpLbl = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    helpLbl:SetPoint("RIGHT", f, "TOPRIGHT", -10, -46)
+    helpLbl:SetFont(STANDARD_TEXT_FONT, 9, "")
+    helpLbl:SetTextColor(COLORS.muted[1], COLORS.muted[2], COLORS.muted[3], 1)
+    helpLbl:SetText("/vig rival <note>")
+    f._helpLbl = helpLbl
+
+    local sf = CreateFrame("ScrollFrame", nil, f, "UIPanelScrollFrameTemplate")
+    sf:SetPoint("TOPLEFT", 10, -64)
+    sf:SetPoint("BOTTOMRIGHT", -28, 10)
+    if sf.SetClipsChildren then sf:SetClipsChildren(true) end
+    local content = CreateFrame("Frame", nil, sf)
+    content:SetSize(480, 1)
+    sf:SetScrollChild(content)
+    f._content = content
+    f._rows = {}
+
+    local emptyLbl = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    emptyLbl:SetPoint("CENTER", sf, "CENTER", 0, 0)
+    emptyLbl:SetTextColor(COLORS.muted[1], COLORS.muted[2], COLORS.muted[3], 1)
+    emptyLbl:Hide()
+    f._empty = emptyLbl
+
+    f:Hide()
+    bookFrame = f
+    return f
+end
+
+refreshBookFrame = function()
+    if not bookFrame or not bookFrame:IsShown() or not VG.db then return end
+    local f = bookFrame
+    local killList = (type(VG.db.kills) == "table") and VG.db.kills or {}
+    f._tabGrudges:SetActive(bookTab == "GRUDGES")
+    f._tabKills:SetActive(bookTab == "KILLS")
+    if f._tabTraffic then f._tabTraffic:SetActive(bookTab == "TRAFFIC") end
+    f._tabHist:SetActive(bookTab == "HISTORY")
+    f._tabKills._label:SetText(#killList > 0 and string.format("KILL LOG (%d)", #killList) or "KILL LOG")
+
+    for _, r in ipairs(f._rows) do r:Hide() end
+    local items = {}
+
+    if bookTab == "GRUDGES" then
+        f._helpLbl:SetText("/vig rival <note>")
+        for k, g in pairs(VG.db.grudges or {}) do
+            if type(g) == "table" then
+                table.insert(items, {
+                    kind = "PLAYER",
+                    key = k,
+                    name = g.name or k,
+                    tag = g.tag or "RIVAL",
+                    note = g.note or "",
+                    sub = ((g.classLabel and g.classLabel ~= "") and (g.classLabel .. " ") or "")
+                        .. ((g.guild and g.guild ~= "") and ("<" .. g.guild .. ">") or ""),
+                    ts = g.addedAt or 0,
+                })
+            end
+        end
+        for k, g in pairs(VG.db.guildGrudges or {}) do
+            if type(g) == "table" then
+                table.insert(items, {
+                    kind = "GUILD",
+                    key = k,
+                    name = "<" .. tostring(g.guild or k) .. ">",
+                    tag = g.tag or "RIVAL",
+                    note = g.note or "",
+                    sub = "Guild Tag",
+                    ts = g.addedAt or 0,
+                })
+            end
+        end
+        table.sort(items, function(a, b)
+            if a.tag ~= b.tag then return a.tag == "RIVAL" end
+            return (a.ts or 0) > (b.ts or 0)
+        end)
+    elseif bookTab == "KILLS" then
+        local relSum, relN, punchUp = 0, 0, 0
+        for idx = #killList, 1, -1 do
+            local krec = killList[idx]
+            if type(krec) == "table" then
+                if type(krec.relLevel) == "number" then
+                    relSum = relSum + krec.relLevel
+                    relN = relN + 1
+                    if krec.relLevel > 0 then punchUp = punchUp + 1 end
+                elseif krec.isSkull then
+                    punchUp = punchUp + 1
+                end
+                local tag = getStanding(krec.victim, krec.guild)
+                table.insert(items, {
+                    kind = "KILL",
+                    killIdx = idx,
+                    rec = krec,
+                    name = krec.victim or "Enemy",
+                    tag = tag,
+                    ts = krec.t or 0,
+                })
+            end
+        end
+        if relN > 0 then
+            f._helpLbl:SetText(string.format("Avg Rel: %+.1f · Punch: %d", relSum / relN, punchUp))
+        else
+            f._helpLbl:SetText("/vig kill [note]")
+        end
+    elseif bookTab == "TRAFFIC" then
+        local zlist = getCombinedTrafficZones()
+        local totM, totE = 0, 0
+        for _, z in ipairs(zlist) do
+            totM = totM + (z.totalMins or 0)
+            totE = totE + (z.totalEnemies or 0)
+            table.insert(items, { kind = "TRAFFIC", rec = z, name = z.zone })
+        end
+        f._helpLbl:SetText(string.format("%d zones · %.1fh", #zlist, totM / 60))
+    else
+        f._helpLbl:SetText("Capped 300 · R-Click HUD")
+        for k, s in pairs(VG.db.seen or {}) do
+            if type(s) == "table" then
+                local tag = getStanding(s.name, s.guild)
+                table.insert(items, {
+                    kind = "SEEN",
+                    key = k,
+                    name = s.name or k,
+                    tag = tag,
+                    guild = s.guild or "",
+                    classLabel = s.classLabel or "",
+                    level = s.level,
+                    zone = s.zone or "",
+                    prevZone = s.prevZone,
+                    count = s.count or 1,
+                    ts = s.lastSeen or 0,
+                })
+            end
+        end
+        table.sort(items, function(a, b) return (a.ts or 0) > (b.ts or 0) end)
+    end
+
+    if #items == 0 then
+        if bookTab == "GRUDGES" then
+            f._empty:SetText("No Rivals or Truces yet.\nTarget an enemy and run /vig rival <note> or Right-Click them on the HUD.")
+        elseif bookTab == "KILLS" then
+            f._empty:SetText("No World PvP kills logged yet.\nAuto-records kills (level, class, zone, relative lvl) — or use /vig kill [note].")
+        elseif bookTab == "TRAFFIC" then
+            f._empty:SetText("No enemy traffic logged yet.\nRoam open-world zones — logs minutes & enemy sightings/hr by hour of day.")
+        else
+            f._empty:SetText("No enemy players spotted yet.\nTurn on Enemy Nameplates (V) and roam contested zones!")
+        end
+        f._empty:Show()
+        f._content:SetHeight(1)
+        return
+    end
+    f._empty:Hide()
+
+    local rowH = 38
+    local curZoneNow = getCurrentZone()
+    for i, it in ipairs(items) do
+        local r = f._rows[i]
+        if not r then
+            r = CreateFrame("Frame", nil, f._content, "BackdropTemplate")
+            r:SetSize(480, rowH)
+            r:EnableMouse(true)
+            r._top = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            r._top:SetPoint("TOPLEFT", 8, -5)
+            r._top:SetPoint("RIGHT", -150, 0)
+            r._top:SetJustifyH("LEFT")
+            r._top:SetWordWrap(false)
+            r._top:SetFont(STANDARD_TEXT_FONT, 10, "")
+            r._bot = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            r._bot:SetPoint("BOTTOMLEFT", 8, 5)
+            r._bot:SetPoint("RIGHT", -150, 0)
+            r._bot:SetJustifyH("LEFT")
+            r._bot:SetWordWrap(false)
+            r._bot:SetFont(STANDARD_TEXT_FONT, 9, "")
+            r._bot:SetTextColor(COLORS.muted[1], COLORS.muted[2], COLORS.muted[3], 1)
+            r._win = makeButton(r, "+W", 24, 20, nil)
+            r._win:SetPoint("RIGHT", -114, 0)
+            r._loss = makeButton(r, "+L", 24, 20, nil)
+            r._loss:SetPoint("RIGHT", -86, 0)
+            r._act = makeButton(r, "Rival", 52, 20, nil)
+            r._act:SetPoint("RIGHT", -30, 0)
+            r._del = makeButton(r, "×", 20, 20, nil)
+            r._del:SetPoint("RIGHT", -6, 0)
+            f._rows[i] = r
+        end
+
+        r:ClearAllPoints()
+        r:SetPoint("TOPLEFT", 0, -(i - 1) * (rowH + 3))
+        r:SetScript("OnEnter", nil)
+        r:SetScript("OnLeave", nil)
+        local isRival = (it.tag == "RIVAL")
+        local isTruce = (it.tag == "TRUCE")
+        local bc = isRival and COLORS.gold or (isTruce and COLORS.cyan or COLORS.border)
+        if bookTab == "KILLS" and it.rec then
+            local rel = it.rec.relLevel
+            if it.rec.isSkull or (type(rel) == "number" and rel >= 2) then
+                bc = COLORS.gold
+            elseif type(rel) == "number" and rel >= 0 then
+                bc = COLORS.emerald
+            else
+                bc = COLORS.border
+            end
+        elseif bookTab == "TRAFFIC" and it.rec then
+            if it.rec.zone == curZoneNow then
+                bc = COLORS.cyan
+            elseif (it.rec.ratePerHr or 0) >= 4 then
+                bc = COLORS.crimson
+            elseif (it.rec.ratePerHr or 0) >= 1 then
+                bc = COLORS.amber
+            else
+                bc = COLORS.emerald
+            end
+        end
+        styleBox(r, COLORS.panel, bc)
+
+        if bookTab == "GRUDGES" then
+            local badge = isRival and "|cffffd700[RIVAL]|r " or "|cff38bdf8[TRUCE]|r "
+            local grec = (it.kind == "PLAYER") and VG.db.grudges[it.key] or nil
+            local w, l = (grec and grec.wins) or 0, (grec and grec.losses) or 0
+            local scoreStr = (it.kind == "PLAYER" and (w > 0 or l > 0))
+                and string.format("  |cff34d399%dW|r-|cfff87171%dL|r", w, l) or ""
+            r._top:SetText(badge .. it.name .. scoreStr .. (it.sub ~= "" and ("  |cff64748b" .. it.sub .. "|r") or ""))
+            r._bot:SetText((it.note ~= "" and ("\"" .. it.note .. "\"  ·  ") or "") .. "Added " .. formatAgo(it.ts))
+            if it.kind == "PLAYER" and isRival then
+                r._win:Show()
+                r._loss:Show()
+                r._win:SetScript("OnClick", function()
+                    if VG.db.grudges[it.key] then
+                        VG.db.grudges[it.key].wins = (VG.db.grudges[it.key].wins or 0) + 1
+                        refreshBookFrame()
+                    end
+                end)
+                r._loss:SetScript("OnClick", function()
+                    if VG.db.grudges[it.key] then
+                        VG.db.grudges[it.key].losses = (VG.db.grudges[it.key].losses or 0) + 1
+                        refreshBookFrame()
+                    end
+                end)
+            else
+                r._win:Hide()
+                r._loss:Hide()
+            end
+            r._act:Show()
+            r._act._label:SetText(isRival and "Truce" or "Rival")
+            r._act:SetScript("OnClick", function()
+                local nextTag = isRival and "TRUCE" or "RIVAL"
+                if it.kind == "GUILD" then
+                    if VG.db.guildGrudges[it.key] then VG.db.guildGrudges[it.key].tag = nextTag end
+                else
+                    if VG.db.grudges[it.key] then VG.db.grudges[it.key].tag = nextTag end
+                end
+                renderThreats()
+                refreshBookFrame()
+            end)
+            r._del:Show()
+            r._del:SetScript("OnClick", function()
+                if it.kind == "GUILD" then
+                    VG.db.guildGrudges[it.key] = nil
+                else
+                    VG.db.grudges[it.key] = nil
+                end
+                renderThreats()
+                refreshBookFrame()
+            end)
+        elseif bookTab == "KILLS" and it.rec then
+            r._win:Hide()
+            r._loss:Hide()
+            local kr = it.rec
+            local relStr = formatRelLevel(kr.relLevel, kr.isSkull)
+            local relHex = (kr.isSkull or (type(kr.relLevel) == "number" and kr.relLevel >= 2)) and "|cffffd700"
+                or ((type(kr.relLevel) == "number" and kr.relLevel >= 0) and "|cff34d399" or "|cff94a3b8")
+            local lvlStr = kr.isSkull and "??" or ("L" .. tostring(kr.level or "?"))
+            local hkTag = kr.hk and " |cff38bdf8[HK]|r" or ""
+            local twinkTag = kr.isTwink and " |cffd946ef[TWINK]|r" or ""
+            local rivalTag = isRival and " |cffffd700[RIVAL]|r" or ""
+            r._top:SetText(string.format("%s[%s]|r %s  |cff94a3b8(%s %s vs your L%d)|r%s%s%s",
+                relHex, relStr, kr.victim or "Enemy", lvlStr, kr.classLabel or "?", kr.myLevel or 0, hkTag, twinkTag, rivalTag))
+            local locStr = (kr.subZone and kr.subZone ~= "" and kr.subZone ~= kr.zone)
+                and (tostring(kr.zone or "Azeroth") .. " — " .. kr.subZone) or tostring(kr.zone or "Azeroth")
+            local noteStr = (kr.note and kr.note ~= "") and (" · \"" .. kr.note .. "\"") or ""
+            r._bot:SetText(string.format("%s%s · %s", locStr, noteStr, formatAgo(kr.t)))
+            r._act:Show()
+            r._act._label:SetText(isRival and "Clear" or "Rival")
+            r._act:SetScript("OnClick", function()
+                if isRival then
+                    setPlayerGrudge(kr.victim, nil)
+                else
+                    setPlayerGrudge(kr.victim, "RIVAL", "", kr.classLabel, kr.guild)
+                end
+                renderThreats()
+                refreshBookFrame()
+            end)
+            r._del:Show()
+            r._del:SetScript("OnClick", function()
+                table.remove(VG.db.kills, it.killIdx)
+                refreshBookFrame()
+            end)
+            r:SetScript("OnEnter", function(self)
+                GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                GameTooltip:AddLine(tostring(kr.victim or "Enemy"), 0.20, 0.83, 0.60)
+                if kr.guild and kr.guild ~= "" then
+                    GameTooltip:AddLine("<" .. kr.guild .. ">", 0.58, 0.64, 0.72)
+                end
+                GameTooltip:AddDoubleLine("Target:", lvlStr .. " " .. tostring(kr.classLabel or "?"), 0.75, 0.82, 0.90, 1, 1, 1)
+                GameTooltip:AddDoubleLine("Relative Level:", relStr .. " (you were L" .. tostring(kr.myLevel or "?") .. ")", 0.75, 0.82, 0.90, 1, 0.84, 0)
+                GameTooltip:AddDoubleLine("Location:", locStr, 0.75, 0.82, 0.90, 0.89, 0.92, 0.96)
+                if kr.char and kr.char ~= "" then
+                    GameTooltip:AddDoubleLine("Slain By:", kr.char, 0.75, 0.82, 0.90, 0.22, 0.74, 0.97)
+                end
+                if kr.hk then
+                    GameTooltip:AddLine("Confirmed Honorable Kill", 0.22, 0.74, 0.97)
+                end
+                if kr.note and kr.note ~= "" then
+                    GameTooltip:AddLine("Note: " .. kr.note, 1.00, 0.84, 0.00, true)
+                end
+                GameTooltip:Show()
+            end)
+            r:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        elseif bookTab == "TRAFFIC" and it.rec then
+            r._win:Hide()
+            r._loss:Hide()
+            r._act:Hide()
+            local tr = it.rec
+            local rate = tr.ratePerHr or 0
+            local rHex = (rate >= 4) and "|cfff87171" or ((rate >= 1) and "|cfff59e0b" or "|cff34d399")
+            local curTag = (tr.zone == curZoneNow) and " |cff38bdf8[HERE]|r" or ""
+            local durStr = (tr.totalMins >= 60) and string.format("%.1fh", tr.totalMins / 60) or string.format("%dm", tr.totalMins)
+            r._top:SetText(string.format("%s%.1f/hr|r  %s%s  |cff94a3b8(%d seen · %s)|r",
+                rHex, rate, tr.zone, curTag, tr.totalEnemies or 0, durStr))
+
+            local function fmtBlock(lbl, b)
+                if not b or (b.m or 0) <= 0 then
+                    return "|cff64748b" .. lbl .. ":--|r"
+                end
+                local br = (b.e / math.max(1, b.m)) * 60
+                local bh = (br >= 4) and "|cfff87171" or ((br >= 1) and "|cfff59e0b" or "|cff34d399")
+                return string.format("%s:%s%.1f|r", lbl, bh, br)
+            end
+            local b = tr.blocks
+            r._bot:SetText(string.format("%s  ·  %s  ·  %s  ·  %s  |cff64748b(enemies/hr)|r",
+                fmtBlock("Night", b.Night), fmtBlock("Morn", b.Morn), fmtBlock("Aftn", b.Aftn), fmtBlock("Prime", b.Prime)))
+
+            r._del:Show()
+            r._del:SetScript("OnClick", function()
+                if VG.db and VG.db.traffic then VG.db.traffic[tr.zone] = nil end
+                sessionTraffic[tr.zone] = nil
+                refreshBookFrame()
+            end)
+            r:SetScript("OnEnter", function(self)
+                GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                GameTooltip:AddLine(tr.zone .. " — Enemy Traffic", 0.22, 0.74, 0.97)
+                GameTooltip:AddDoubleLine("Overall Rate:", string.format("%.1f enemies/hr (%d in %s)", rate, tr.totalEnemies or 0, durStr),
+                    0.75, 0.82, 0.90, 1, 1, 1)
+                if tr.peakHr ~= nil then
+                    GameTooltip:AddDoubleLine("Busiest Hour:", string.format("%02d:00 (%.1f/hr)", tr.peakHr, tr.peakRate or 0),
+                        0.75, 0.82, 0.90, 0.96, 0.36, 0.36)
+                end
+                if tr.quietHr ~= nil then
+                    GameTooltip:AddDoubleLine("Quietest Hour:", string.format("%02d:00 (%.1f/hr)", tr.quietHr, tr.quietRate or 0),
+                        0.75, 0.82, 0.90, 0.20, 0.83, 0.60)
+                end
+                GameTooltip:AddLine(" ")
+                GameTooltip:AddLine("Observed Hours (Local Clock):", 0.58, 0.64, 0.72)
+                for hr = 0, 23 do
+                    local hb = tr.hours[hr]
+                    if hb and ((hb.m or 0) > 0 or (hb.e or 0) > 0) then
+                        local em = math.max(1, hb.m or 0)
+                        local hrRate = ((hb.e or 0) / em) * 60
+                        local hrR, hrG, hrB = (hrRate >= 4) and 0.96 or ((hrRate >= 1) and 0.96 or 0.20),
+                            (hrRate >= 4) and 0.36 or ((hrRate >= 1) and 0.62 or 0.83),
+                            (hrRate >= 4) and 0.36 or ((hrRate >= 1) and 0.04 or 0.60)
+                        GameTooltip:AddDoubleLine(
+                            string.format("  %02d:00 - %02d:59", hr, hr),
+                            string.format("%.1f/hr (%d in %dm)", hrRate, hb.e or 0, em),
+                            0.85, 0.90, 0.95, hrR, hrG, hrB)
+                    end
+                end
+                GameTooltip:AddLine(" ")
+                GameTooltip:AddLine("Saved automatically on logout or /reload (15m dedupe/enemy).", 0.50, 0.58, 0.68, true)
+                GameTooltip:Show()
+            end)
+            r:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        else
+            r._win:Hide()
+            r._loss:Hide()
+            local badge = isRival and "|cffffd700[RIVAL]|r " or (isTruce and "|cff38bdf8[TRUCE]|r " or "")
+            local lvl = it.level and ("L" .. it.level .. " ") or ""
+            local gStr = (it.guild and it.guild ~= "") and (" <" .. it.guild .. ">") or ""
+            r._top:SetText(string.format("%s%s  |cff94a3b8(%s%s)%s|r", badge, it.name, lvl, it.classLabel, gStr))
+            local pz = it.prevZone and (" · prev " .. it.prevZone) or ""
+            r._bot:SetText(string.format("Seen %dx · %s%s · %s", it.count, it.zone, pz, formatAgo(it.ts)))
+            r._act:Show()
+            r._act._label:SetText(isRival and "Clear" or "Rival")
+            r._act:SetScript("OnClick", function()
+                if isRival then
+                    setPlayerGrudge(it.name, nil)
+                else
+                    setPlayerGrudge(it.name, "RIVAL", "", it.classLabel, it.guild)
+                end
+                renderThreats()
+                refreshBookFrame()
+            end)
+            r._del:Show()
+            r._del:SetScript("OnClick", function()
+                VG.db.seen[it.key] = nil
+                refreshBookFrame()
+            end)
+        end
+        r:Show()
+    end
+    f._content:SetHeight(math.max(1, #items * (rowH + 3)))
+end
+
+function VG.ToggleBook()
+    local f = buildBookFrame()
+    if f:IsShown() then
+        f:Hide()
+    else
+        f:Show()
+        refreshBookFrame()
+    end
+end
+
+-- =========================================================================
+-- 3. ENEMY PLAYER TOOLTIP INTEGRATION (Out-of-Combat, Secret-Value Guarded)
+-- =========================================================================
+local function onUnitTooltip(tooltip)
+    if not tooltip or not VG.db then return end
+    if InCombatLockdown and InCombatLockdown() then return end
+    if not tooltip.GetUnit then return end
+    local okU, _, unit = pcall(tooltip.GetUnit, tooltip)
+    if not okU or isSecret(unit) or type(unit) ~= "string" or unit == "" then return end
+
+    if not safeCall(UnitIsPlayer, unit) then return end
+    if not safeCall(UnitIsEnemy, "player", unit) then return end
+
+    local name = getFullPlayerName(unit)
+    if not name or name == "" then return end
+    local guild = safeCall(GetGuildInfo, unit)
+    local lvl = safeCall(UnitLevel, unit)
+    local myLvl = safeCall(UnitLevel, "player") or 1
+    local isSkull = (lvl == -1)
+    local isRun = isSkull or (type(lvl) == "number" and lvl >= (myLvl + RUN_LEVEL_DIFF))
+    local tag, note, src = getStanding(name, guild)
+    local seenRec = VG.db.seen and VG.db.seen[normKey(name)]
+
+    if isRun then
+        local diffTxt = isSkull and "?? Skull" or ("+" .. tostring(lvl - myLvl) .. " levels above you")
+        tooltip:AddLine("Vigilance: [RUN] " .. diffTxt, 1.00, 0.18, 0.18)
+    end
+    if tag == "RIVAL" then
+        local srcTag = (src == "GUILD") and " [Guild]" or ""
+        tooltip:AddLine("Vigilance: RIVAL" .. srcTag .. ((note and note ~= "") and (" — " .. note) or ""), 1.00, 0.84, 0.00, true)
+    elseif tag == "TRUCE" then
+        local srcTag = (src == "GUILD") and " [Guild]" or ""
+        tooltip:AddLine("Vigilance: TRUCE" .. srcTag .. ((note and note ~= "") and (" — " .. note) or ""), 0.22, 0.74, 0.97, true)
+    end
+    if seenRec and (seenRec.count or 0) > 1 then
+        local prev = seenRec.prevZone and (" · prev " .. seenRec.prevZone) or ""
+        tooltip:AddLine(string.format("Vigilance: Seen %dx%s (%s)", seenRec.count, prev, formatAgo(seenRec.lastSeen)), 0.58, 0.64, 0.72)
+    end
+end
+
+if TooltipDataProcessor and TooltipDataProcessor.AddTooltipPostCall and Enum and Enum.TooltipDataType and Enum.TooltipDataType.Unit then
+    TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Unit, onUnitTooltip)
+elseif GameTooltip and GameTooltip.HookScript then
+    GameTooltip:HookScript("OnTooltipSetUnit", onUnitTooltip)
+end
+
+-- =========================================================================
+-- 4. BATTLEGROUND ENEMY COMPOSITION FORECAST (Shockadin Matchup Analyzer)
+-- =========================================================================
+local bgFrame = nil
+local lastBGData = nil
+
+local function buildBGFrame()
+    if bgFrame then return bgFrame end
+    local f = CreateFrame("Frame", "VigilanceBGFrame", UIParent, "BackdropTemplate")
+    f:SetSize(300, 108)
+    local pos = (VG.db and VG.db.bgPos) or { point = "TOPRIGHT", x = -220, y = -110 }
+    f:SetPoint(pos.point or "TOPRIGHT", UIParent, pos.point or "TOPRIGHT", pos.x or -220, pos.y or -110)
+    f:SetFrameStrata("HIGH")
+    f:SetToplevel(true)
+    f:SetClampedToScreen(true)
+    f:EnableMouse(true)
+    f:SetMovable(true)
+    f:RegisterForDrag("LeftButton")
+    f:SetScript("OnDragStart", function(self)
+        if IsShiftKeyDown() then
+            self._dragging = true
+            self:StartMoving()
+        end
+    end)
+    f:SetScript("OnDragStop", function(self)
+        if self._dragging then
+            self._dragging = false
+            self:StopMovingOrSizing()
+            local pt, _, _, x, y = self:GetPoint()
+            if VG.db then
+                VG.db.bgPos = { point = pt, x = math.floor(x + 0.5), y = math.floor(y + 0.5) }
+            end
+        end
+    end)
+    styleBox(f, COLORS.bg, COLORS.cyan)
+
+    local hdr = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    hdr:SetPoint("TOPLEFT", 10, -7)
+    hdr:SetFont(STANDARD_TEXT_FONT, 10, "OUTLINE")
+    hdr:SetTextColor(COLORS.cyan[1], COLORS.cyan[2], COLORS.cyan[3], 1)
+    hdr:SetText("VIGILANCE // BG MATCHUP")
+    f._hdr = hdr
+
+    local closeBtn = CreateFrame("Button", nil, f)
+    closeBtn:SetSize(16, 16)
+    closeBtn:SetPoint("TOPRIGHT", -4, -4)
+    local ct = closeBtn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    ct:SetPoint("CENTER")
+    ct:SetTextColor(COLORS.muted[1], COLORS.muted[2], COLORS.muted[3], 1)
+    ct:SetText("×")
+    closeBtn:SetScript("OnClick", function() f:Hide() end)
+
+    local refBtn = makeButton(f, "Refresh", 48, 16, function()
+        if RequestBattlefieldScoreData then pcall(RequestBattlefieldScoreData) end
+        VG.RefreshBGForecast()
+    end)
+    refBtn:SetPoint("TOPRIGHT", -24, -5)
+
+    local verdict = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    verdict:SetPoint("TOPLEFT", 10, -24)
+    verdict:SetPoint("RIGHT", -10, 0)
+    verdict:SetJustifyH("LEFT")
+    verdict:SetFont(STANDARD_TEXT_FONT, 11, "OUTLINE")
+    f._verdict = verdict
+
+    local counts = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    counts:SetPoint("TOPLEFT", 10, -42)
+    counts:SetPoint("RIGHT", -10, 0)
+    counts:SetJustifyH("LEFT")
+    counts:SetFont(STANDARD_TEXT_FONT, 10, "")
+    f._counts = counts
+
+    local line1 = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    line1:SetPoint("TOPLEFT", 10, -59)
+    line1:SetPoint("RIGHT", -10, 0)
+    line1:SetJustifyH("LEFT")
+    line1:SetWordWrap(false)
+    line1:SetFont(STANDARD_TEXT_FONT, 9, "")
+    f._line1 = line1
+
+    local line2 = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    line2:SetPoint("TOPLEFT", 10, -74)
+    line2:SetPoint("RIGHT", -10, 0)
+    line2:SetJustifyH("LEFT")
+    line2:SetWordWrap(false)
+    line2:SetFont(STANDARD_TEXT_FONT, 9, "")
+    f._line2 = line2
+
+    local footer = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    footer:SetPoint("BOTTOMLEFT", 10, 6)
+    footer:SetPoint("RIGHT", -10, 0)
+    footer:SetJustifyH("LEFT")
+    footer:SetFont(STANDARD_TEXT_FONT, 9, "")
+    footer:SetTextColor(COLORS.muted[1], COLORS.muted[2], COLORS.muted[3], 1)
+    f._footer = footer
+
+    f:SetScript("OnEnter", function(self)
+        local d = lastBGData
+        if not d or d.total == 0 then return end
+        GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+        GameTooltip:AddLine("Vigilance — Enemy BG Roster (" .. d.total .. ")", 0.22, 0.74, 0.97)
+        GameTooltip:AddDoubleLine("Mana Drainers (Hunt/Lock/Pri):", tostring(d.drainers), 0.85, 0.90, 0.95, 0.96, 0.36, 0.36)
+        local function addGroup(title, list, r, g, b)
+            if #list == 0 then return end
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine(title .. " (" .. #list .. "):", r, g, b)
+            for i = 1, math.min(#list, 10) do
+                local p = list[i]
+                local rivalMark = (getStanding(p.name, nil) == "RIVAL") and "|cffffd700* |r" or ""
+                GameTooltip:AddDoubleLine("  " .. rivalMark .. p.name, p.classLabel .. " · " .. p.note, 0.89, 0.91, 0.94, r, g, b)
+            end
+            if #list > 10 then
+                GameTooltip:AddLine("  ...and " .. (#list - 10) .. " more", 0.58, 0.64, 0.72)
+            end
+        end
+        addGroup("MEAN (Kite / Drain / Dispel)", d.byTier.MEAN, 0.96, 0.36, 0.36)
+        addGroup("SLOG (Even / Attrition)", d.byTier.SLOG, 0.96, 0.62, 0.04)
+        addGroup("GOOD (Favorable Brawl)", d.byTier.GOOD, 0.20, 0.83, 0.60)
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine("Shift-Drag to reposition.", 0.50, 0.58, 0.68)
+        GameTooltip:Show()
+    end)
+    f:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+    f:Hide()
+    bgFrame = f
+    return f
+end
+
+local function readEnemyBGRoster()
+    local myFactionStr = safeCall(UnitFactionGroup, "player") or "Alliance"
+    local myFactionID = (myFactionStr == "Alliance") and 1 or 0
+    local enemyFactionID = 1 - myFactionID
+
+    local enemies = {}
+    local n = (GetNumBattlefieldScores and GetNumBattlefieldScores()) or 0
+    if n <= 0 then return enemies end
+
+    for i = 1, n do
+        local name, faction, classToken, classLoc
+        if C_PvP and C_PvP.GetScoreInfo then
+            local ok, info = pcall(C_PvP.GetScoreInfo, i)
+            if ok and type(info) == "table" then
+                name = info.name
+                faction = info.faction
+                classToken = info.classToken
+                classLoc = info.className
+            end
+        end
+        if (not name) and GetBattlefieldScore then
+            local ok, bName, _, _, _, _, bFaction, _, bClass, bToken = pcall(GetBattlefieldScore, i)
+            if ok then
+                name = bName
+                faction = bFaction
+                classLoc = bClass
+                classToken = bToken
+            end
+        end
+        if name and (not isSecret(name)) and faction == enemyFactionID then
+            local m = getMatchup(classToken or classLoc)
+            table.insert(enemies, {
+                name = tostring(name):gsub("%s*%-%s*[^%s]+$", ""),
+                classFile = classToken or "",
+                classLabel = classLoc or m.label,
+                short = m.short,
+                tier = m.tier,
+                note = m.note,
+                drainer = m.drainer,
+            })
+        end
+    end
+    return enemies
+end
+
+local function summarizeAndRenderBG(enemies, isPreview)
+    local f = buildBGFrame()
+    local byTier = { MEAN = {}, SLOG = {}, GOOD = {} }
+    local drainers = 0
+    local rivalCount = 0
+    for _, e in ipairs(enemies) do
+        table.insert(byTier[e.tier] or byTier.SLOG, e)
+        if e.drainer then drainers = drainers + 1 end
+        if getStanding(e.name, nil) == "RIVAL" then rivalCount = rivalCount + 1 end
+    end
+
+    local total = #enemies
+    local nMean, nSlog, nGood = #byTier.MEAN, #byTier.SLOG, #byTier.GOOD
+    lastBGData = {
+        total = total,
+        nMean = nMean,
+        nSlog = nSlog,
+        nGood = nGood,
+        drainers = drainers,
+        byTier = byTier,
+    }
+
+    f._hdr:SetText(isPreview and "VIGILANCE // BG MATCHUP (PREVIEW)" or "VIGILANCE // BG MATCHUP")
+
+    if total == 0 then
+        styleBox(f, COLORS.bg, COLORS.border)
+        f._verdict:SetTextColor(COLORS.muted[1], COLORS.muted[2], COLORS.muted[3], 1)
+        f._verdict:SetText("WAITING FOR ENEMY ROSTER...")
+        f._counts:SetText("|cff64748bClick Refresh or open Scoreboard (Shift+Space)|r")
+        f._line1:SetText("")
+        f._line2:SetText("")
+        f._footer:SetText("Shift-Drag to move · Hover for enemy breakdown")
+        f:Show()
+        return
+    end
+
+    local meanPct = (nMean / total) * 100
+    local goodPct = (nGood / total) * 100
+    local vCol, vTxt
+    if meanPct >= 50 then
+        vCol = COLORS.crimson
+        vTxt = "KITE / DRAIN HELL — Hug Pillars & Support"
+    elseif goodPct >= 45 and nGood > nMean then
+        vCol = COLORS.emerald
+        vTxt = "BRAWL LOBBY — Push Mid & Holy Shock!"
+    else
+        vCol = COLORS.amber
+        vTxt = "MIXED SKIRMISH — Pick Your Targets"
+    end
+
+    styleBox(f, COLORS.bg, vCol)
+    f._verdict:SetTextColor(vCol[1], vCol[2], vCol[3], 1)
+    f._verdict:SetText(vTxt)
+    local rStr = (rivalCount > 0) and string.format(" · |cffffd700%d Rival|r", rivalCount) or ""
+    f._counts:SetText(string.format("|cfff87171%d Mean|r · |cfff59e0b%d Slog|r · |cff34d399%d Good|r |cff94a3b8(%d Drain)|r%s",
+        nMean, nSlog, nGood, drainers, rStr))
+
+    local function fmtTierClasses(list)
+        local tally = {}
+        local order = {}
+        for _, p in ipairs(list) do
+            if not tally[p.short] then table.insert(order, p.short) end
+            tally[p.short] = (tally[p.short] or 0) + 1
+        end
+        local parts = {}
+        for _, s in ipairs(order) do
+            table.insert(parts, string.format("%d %s", tally[s], s))
+        end
+        return (#parts > 0) and table.concat(parts, ", ") or "none"
+    end
+
+    f._line1:SetText("|cfff87171Mean:|r " .. fmtTierClasses(byTier.MEAN))
+    f._line2:SetText("|cff34d399Good:|r " .. fmtTierClasses(byTier.GOOD) .. "   |cfff59e0bSlog:|r " .. fmtTierClasses(byTier.SLOG))
+    f._footer:SetText(string.format("Enemy team: %d scanned · Hover for roster · Shift-Drag", total))
+    f:Show()
+end
+
+function VG.RefreshBGForecast()
+    if not isInBattleground() then
+        if bgFrame and (not previewActive) then bgFrame:Hide() end
+        return
+    end
+    local enemies = readEnemyBGRoster()
+    summarizeAndRenderBG(enemies, false)
+end
+
+-- =========================================================================
+-- PREVIEW & SLASH COMMANDS (/vig, /vigilance)
+-- =========================================================================
+function VG.ShowPreview()
+    previewActive = true
+    local myLvl = safeCall(UnitLevel, "player") or 35
+    threats = {
+        ["kragthar bloodfang"] = {
+            name = "Kragthar Bloodfang", guild = "Ironclad", level = myLvl + 2, isSkull = false,
+            classFile = "HUNTER", classLabel = "Hunter", tier = "MEAN",
+            note = "Mana Drain / Kite", standing = "RIVAL", grudgeNote = "Arathi kiter — drains mana!",
+            targetingYou = true, maxHP = 2100, baseHP = 1490, hpPctAbove = 41, isTwink = true,
+            seenCount = 3, prevZone = "Arathi Highlands", prevLevel = myLvl - 1, seenAt = time(),
+        },
+        ["dreadlock shadow"] = {
+            name = "Dreadlock Shadow", guild = "Blackhand", level = nil, isSkull = true, isRun = true,
+            classFile = "WARLOCK", classLabel = "Warlock", matchupTier = "MEAN", tier = "RUN",
+            note = "Drain / Fear", seenCount = 2, prevZone = "Duskwood", seenAt = time(),
+        },
+        ["stabbinz quick"] = {
+            name = "Stabbinz Quick", guild = "", level = myLvl, isSkull = false,
+            classFile = "ROGUE", classLabel = "Rogue", tier = "GOOD",
+            note = "Plate / Bubble Food", seenCount = 1, seenAt = time(),
+        },
+    }
+    renderThreats()
+
+    local sampleBG = {
+        { name = "Kragthar Bloodfang", classLabel = "Hunter",  short = "Hunt", tier = "MEAN", note = "Mana Drain / Kite", drainer = true  },
+        { name = "Bowz Windrunner",    classLabel = "Hunter",  short = "Hunt", tier = "MEAN", note = "Mana Drain / Kite", drainer = true  },
+        { name = "Zulhex Dark",        classLabel = "Warlock", short = "Lock", tier = "MEAN", note = "Drain / Fear",      drainer = true  },
+        { name = "Frostbite Cold",     classLabel = "Mage",    short = "Mage", tier = "MEAN", note = "Kite / Nova",       drainer = false },
+        { name = "Shadowm Void",       classLabel = "Priest",  short = "Pri",  tier = "MEAN", note = "Mana Burn / Dispel",drainer = true  },
+        { name = "Moonglow Wild",      classLabel = "Druid",   short = "Dru",  tier = "SLOG", note = "Root / Shift Slog", drainer = false },
+        { name = "Totemz Storm",       classLabel = "Shaman",  short = "Sham", tier = "SLOG", note = "Purge / Totem Slog",drainer = false },
+        { name = "Grommash Axe",       classLabel = "Warrior", short = "War",  tier = "GOOD", note = "Holy Shock Brawl",  drainer = false },
+        { name = "Stabbinz Quick",     classLabel = "Rogue",   short = "Rog",  tier = "GOOD", note = "Plate / Bubble Food",drainer = false },
+        { name = "Slicem Night",       classLabel = "Rogue",   short = "Rog",  tier = "GOOD", note = "Plate / Bubble Food",drainer = false },
+    }
+    summarizeAndRenderBG(sampleBG, true)
+    print("|cff38bdf8[Vigilance]|r Preview shown — Shift-Drag panels or click × to dismiss. /vig book opens your Grudge Book.")
+end
+
+local function resolveCommandTarget()
+    if safeCall(UnitIsPlayer, "target") and safeCall(UnitIsEnemy, "player", "target") then
+        local nm = getFullPlayerName("target")
+        local cl = safeCall(UnitClass, "target")
+        local gd = safeCall(GetGuildInfo, "target")
+        if nm and nm ~= "" then
+            return nm, cl, gd
+        end
+    end
+    if lastSpottedEnemy and lastSpottedEnemy.name then
+        return lastSpottedEnemy.name, lastSpottedEnemy.classLabel, lastSpottedEnemy.guild
+    end
+    return nil, nil, nil
+end
+
+-- =========================================================================
+-- EVENT DRIVER (Zero COMBAT_LOG_EVENT_UNFILTERED; 100% Forever 1.60.1 safe)
+-- =========================================================================
+local evFrame = CreateFrame("Frame")
+evFrame:RegisterEvent("ADDON_LOADED")
+evFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
+evFrame:RegisterEvent("ZONE_CHANGED_NEW_AREA")
+evFrame:RegisterEvent("NAME_PLATE_UNIT_ADDED")
+evFrame:RegisterEvent("UPDATE_MOUSEOVER_UNIT")
+evFrame:RegisterEvent("PLAYER_TARGET_CHANGED")
+evFrame:RegisterEvent("UNIT_TARGET")
+evFrame:RegisterEvent("UNIT_HEALTH")
+evFrame:RegisterEvent("CHAT_MSG_COMBAT_HONOR_GAIN")
+evFrame:RegisterEvent("PLAYER_DEAD")
+evFrame:RegisterEvent("PLAYER_LOGOUT")
+evFrame:RegisterEvent("UPDATE_BATTLEFIELD_SCORE")
+
+local ticker = nil
+local bgTickCount = 0
+
+evFrame:SetScript("OnEvent", function(_, event, arg1)
+    if event == "ADDON_LOADED" and arg1 == ADDON_NAME then
+        initDB()
+        hookWorldMap()
+        if not ticker and C_Timer and C_Timer.NewTicker then
+            ticker = C_Timer.NewTicker(2.0, function()
+                if isInBattleground() then
+                    bgTickCount = bgTickCount + 1
+                    if bgTickCount >= 8 then
+                        bgTickCount = 0
+                        if RequestBattlefieldScoreData then pcall(RequestBattlefieldScoreData) end
+                    end
+                else
+                    sweepVisibleNameplates()
+                    if next(threats) ~= nil and not previewActive then
+                        renderThreats()
+                    end
+                    -- Accumulate 1-minute open-world traffic presence ticks in session memory
+                    trafficTickAccum = trafficTickAccum + 2
+                    if trafficTickAccum >= 60 then
+                        trafficTickAccum = trafficTickAccum - 60
+                        tickTrafficMinute()
+                    end
+                    -- Prune stale engagement memory
+                    local now = time()
+                    for k, e in pairs(engaged) do
+                        if (now - (e.seenAliveAt or 0)) > (ENGAGED_TTL + 10) then
+                            engaged[k] = nil
+                        end
+                    end
+                end
+            end)
+        end
+        print("|cff38bdf8[Vigilance]|r v" .. VG.VERSION .. " loaded. /vig book · /vig kills · /vig traffic · /vig test.")
+
+    elseif event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" then
+        previewActive = false
+        threats = {}
+        engaged = {}
+        if threatFrame then threatFrame:Hide() end
+        if isInBattleground() then
+            if RequestBattlefieldScoreData then pcall(RequestBattlefieldScoreData) end
+            C_Timer.After(1.5, VG.RefreshBGForecast)
+        else
+            if bgFrame then bgFrame:Hide() end
+            C_Timer.After(1.0, sweepVisibleNameplates)
+        end
+
+    elseif event == "NAME_PLATE_UNIT_ADDED" then
+        if type(arg1) == "string" then
+            inspectEnemyUnit(arg1, false)
+        end
+
+    elseif event == "UNIT_TARGET" then
+        if type(arg1) == "string" and arg1 ~= "player" and arg1 ~= "pet" then
+            inspectEnemyUnit(arg1, true)
+        end
+
+    elseif event == "UNIT_HEALTH" then
+        if type(arg1) == "string" and arg1 ~= "player" and arg1 ~= "pet" and (not isInBattleground()) then
+            if safeCall(UnitIsPlayer, arg1) and safeCall(UnitIsEnemy, "player", arg1) then
+                if safeCall(UnitIsDeadOrGhost, arg1) then
+                    checkUnitDeathKill(arg1)
+                else
+                    inspectEnemyUnit(arg1, true)
+                end
+            end
+        end
+
+    elseif event == "CHAT_MSG_COMBAT_HONOR_GAIN" then
+        if type(arg1) == "string" then
+            handleHonorGainChat(arg1)
+        end
+
+    elseif event == "UPDATE_MOUSEOVER_UNIT" then
+        inspectEnemyUnit("mouseover", false)
+
+    elseif event == "PLAYER_TARGET_CHANGED" then
+        inspectEnemyUnit("target", false)
+
+    elseif event == "PLAYER_DEAD" then
+        if not isInAnyInstance() then
+            if lastAggressor and (time() - (lastAggressor.t or 0)) <= 30 then
+                recordMapEvent("PVP_DEATH", lastAggressor.name, lastAggressor.classLabel, lastAggressor.isSkull and -1 or lastAggressor.level)
+                showLastAggressorPrompt(lastAggressor)
+            else
+                recordMapEvent("PVE_DEATH", nil, nil, nil)
+            end
+        end
+
+    elseif event == "PLAYER_LOGOUT" then
+        flushSessionTrafficToDB()
+
+    elseif event == "UPDATE_BATTLEFIELD_SCORE" then
+        if isInBattleground() then
+            VG.RefreshBGForecast()
+        end
+    end
+end)
+
+SLASH_VIGILANCE1 = "/vig"
+SLASH_VIGILANCE2 = "/vigilance"
+SlashCmdList["VIGILANCE"] = function(msg)
+    local cmd, rest = (msg or ""):match("^%s*(%S*)%s*(.-)%s*$")
+    cmd = (cmd or ""):lower()
+    rest = rest or ""
+
+    if cmd == "test" or cmd == "preview" then
+        VG.ShowPreview()
+    elseif cmd == "maptest" or cmd == "map" then
+        VG.ToggleMapPreview()
+    elseif cmd == "book" or cmd == "grudge" or cmd == "grudges" or cmd == "rivals" or cmd == "history" or cmd == "kills" or cmd == "killlog" or cmd == "traffic" or cmd == "heat" then
+        if cmd == "history" then
+            bookTab = "HISTORY"
+        elseif cmd == "kills" or cmd == "killlog" then
+            bookTab = "KILLS"
+        elseif cmd == "traffic" or cmd == "heat" then
+            bookTab = "TRAFFIC"
+        else
+            bookTab = "GRUDGES"
+        end
+        local f = buildBookFrame()
+        if f:IsShown() and cmd == "book" then
+            f:Hide()
+        else
+            f:Show()
+            refreshBookFrame()
+        end
+    elseif cmd == "kill" then
+        -- Manual kill log fallback (target enemy player, or most recent engaged/spotted enemy)
+        local myLvl = safeCall(UnitLevel, "player") or 1
+        if safeCall(UnitIsPlayer, "target") and safeCall(UnitIsEnemy, "player", "target") then
+            local nm = getFullPlayerName("target")
+            local lvl = safeCall(UnitLevel, "target")
+            local cl, cf = safeCall(UnitClass, "target")
+            local gd = safeCall(GetGuildInfo, "target")
+            if nm and nm ~= "" then
+                recordWorldPvPKill({
+                    victim = nm, guild = gd or "", classFile = cf or "", classLabel = cl or "Unknown",
+                    level = (type(lvl) == "number" and lvl > 0) and lvl or nil, isSkull = (lvl == -1),
+                    myLevel = myLvl, zone = getCurrentZone(), subZone = getCurrentSubZone(),
+                    hk = false, note = rest,
+                })
+                return
+            end
+        end
+        local best = nil
+        for _, e in pairs(engaged) do
+            if not best or (e.seenAliveAt or 0) > (best.seenAliveAt or 0) then best = e end
+        end
+        local src = best or lastSpottedEnemy
+        if src and src.name then
+            recordWorldPvPKill({
+                victim = src.name, guild = src.guild or "", classFile = src.classFile or "",
+                classLabel = src.classLabel or "Unknown", level = src.level, isSkull = src.isSkull,
+                myLevel = myLvl, zone = getCurrentZone(), subZone = getCurrentSubZone(),
+                tier = src.tier, isTwink = src.isTwink, hk = false, note = rest,
+            })
+        else
+            print("|cff38bdf8[Vigilance]|r Target an enemy player (or fight one first) to log a kill.")
+        end
+    elseif cmd == "rival" or cmd == "kos" then
+        local nm, cl, gd = resolveCommandTarget()
+        if not nm then
+            print("|cff38bdf8[Vigilance]|r Target an enemy player (or spot one first) to mark as RIVAL.")
+        else
+            setPlayerGrudge(nm, "RIVAL", rest, cl, gd)
+            renderThreats()
+            refreshBookFrame()
+        end
+    elseif cmd == "truce" or cmd == "chill" then
+        local nm, cl, gd = resolveCommandTarget()
+        if not nm then
+            print("|cff38bdf8[Vigilance]|r Target an enemy player (or spot one first) to mark as TRUCE.")
+        else
+            setPlayerGrudge(nm, "TRUCE", rest, cl, gd)
+            renderThreats()
+            refreshBookFrame()
+        end
+    elseif cmd == "guild" then
+        local sub, note = rest:match("^(%S*)%s*(.-)%s*$")
+        sub = (sub or ""):lower()
+        local _, _, gd = resolveCommandTarget()
+        if not gd or gd == "" then
+            print("|cff38bdf8[Vigilance]|r Target an enemy player in a guild first.")
+        elseif sub == "rival" or sub == "kos" then
+            setGuildGrudge(gd, "RIVAL", note)
+            renderThreats()
+            refreshBookFrame()
+        elseif sub == "truce" or sub == "chill" then
+            setGuildGrudge(gd, "TRUCE", note)
+            renderThreats()
+            refreshBookFrame()
+        elseif sub == "clear" then
+            setGuildGrudge(gd, nil)
+            renderThreats()
+            refreshBookFrame()
+        else
+            print("|cff38bdf8[Vigilance]|r Usage: /vig guild rival [note]  |  /vig guild truce [note]  |  /vig guild clear")
+        end
+    elseif cmd == "clear" then
+        if rest ~= "" then
+            setPlayerGrudge(rest, nil)
+        else
+            local nm = resolveCommandTarget()
+            if nm then setPlayerGrudge(nm, nil) else print("|cff38bdf8[Vigilance]|r Usage: /vig clear [Player Name]") end
+        end
+        renderThreats()
+        refreshBookFrame()
+    elseif cmd == "sound" then
+        VG.db.sound = not VG.db.sound
+        print("|cff38bdf8[Vigilance]|r Alert sound: " .. (VG.db.sound and "ON" or "OFF"))
+    elseif cmd == "level" or cmd == "all" then
+        VG.db.onlyAtOrAbove = not VG.db.onlyAtOrAbove
+        print("|cff38bdf8[Vigilance]|r Threat filter: " .. (VG.db.onlyAtOrAbove and ">= Your Level (or ?? Skull)" or "ALL Enemy Players"))
+    elseif cmd == "toggle" then
+        VG.db.enabled = not VG.db.enabled
+        print("|cff38bdf8[Vigilance]|r World PvP Threat Radar: " .. (VG.db.enabled and "ENABLED" or "PAUSED"))
+        if not VG.db.enabled and threatFrame then threatFrame:Hide() end
+    elseif cmd == "reset" then
+        VG.db.threatPos = { point = "TOP", x = 0, y = -110 }
+        VG.db.bgPos = { point = "TOPRIGHT", x = -220, y = -110 }
+        if threatFrame then
+            threatFrame:ClearAllPoints()
+            threatFrame:SetPoint("TOP", UIParent, "TOP", 0, -110)
+        end
+        if bgFrame then
+            bgFrame:ClearAllPoints()
+            bgFrame:SetPoint("TOPRIGHT", UIParent, "TOPRIGHT", -220, -110)
+        end
+        print("|cff38bdf8[Vigilance]|r Panel positions reset.")
+    elseif cmd == "bg" then
+        if RequestBattlefieldScoreData then pcall(RequestBattlefieldScoreData) end
+        VG.RefreshBGForecast()
+    else
+        print("|cff38bdf8[Vigilance]|r v" .. VG.VERSION .. " — RP-PvP Shockadin Radar, Kill Log & BG Forecast:")
+        print("  /vig book — open Grudge Book, Kill Log, Traffic & History")
+        print("  /vig kills — open World PvP Kill Log directly")
+        print("  /vig traffic — open Zone Enemy Traffic (enemies/hr by hour)")
+        print("  /vig maptest — preview World Map pins & continent heat bubbles")
+        print("  /vig kill [note] — manually log a kill on target (or last enemy)")
+        print("  /vig rival [note] — mark target (or last spotted) as RIVAL")
+        print("  /vig truce [note] — mark target (or last spotted) as TRUCE (silent)")
+        print("  /vig guild rival/truce/clear [note] — mark target's <Guild>")
+        print("  /vig test — preview & Shift-Drag HUD panels")
+        print("  /vig sound — toggle alert chime (" .. (VG.db and VG.db.sound and "ON" or "OFF") .. ")")
+        print("  /vig level — toggle >= Your Level vs ALL (" .. (VG.db and VG.db.onlyAtOrAbove and ">= Your Level" or "ALL") .. ")")
+    end
+end
