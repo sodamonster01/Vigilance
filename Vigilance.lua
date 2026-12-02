@@ -1,6 +1,6 @@
 local ADDON_NAME, VG = ...
 
-VG.VERSION = "0.9.0"
+VG.VERSION = "0.9.1"
 
 -- =========================================================================
 -- UNIVERSAL 9x9 CLASSIC VANILLA CLASS MATCHUP ENGINE (Auto-Detected)
@@ -4411,13 +4411,39 @@ end
 local function ensureMinimapButton()
     if not Minimap then return end
     if not minimapBtn then
-        local b = CreateFrame("Button", "VigilanceMinimapBtn", Minimap, "BackdropTemplate")
-        b:SetSize(28, 28)
+        local b = CreateFrame("Button", "VigilanceMinimapBtn", Minimap)
+        b:SetSize(30, 30)
         b:SetFrameStrata("MEDIUM")
         b:SetFrameLevel(8)
         b:RegisterForClicks("LeftButtonUp", "RightButtonUp")
         b:RegisterForDrag("LeftButton")
-        styleBox(b, { 0.05, 0.07, 0.11, 0.96 }, COLORS.crimson)
+
+        local ringTex = b:CreateTexture(nil, "BACKGROUND")
+        ringTex:SetSize(30, 30)
+        ringTex:SetPoint("CENTER", 0, 0)
+        ringTex:SetTexture("Interface\\Buttons\\WHITE8X8")
+        ringTex:SetVertexColor(COLORS.crimson[1], COLORS.crimson[2], COLORS.crimson[3], 0.95)
+        if b.CreateMaskTexture then
+            local ringMask = b:CreateMaskTexture()
+            ringMask:SetAllPoints(ringTex)
+            ringMask:SetTexture("Interface\\CHARACTERFRAME\\TempPortraitAlphaMask", "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE")
+            ringTex:AddMaskTexture(ringMask)
+        end
+        b._ring = ringTex
+
+        local bgTex = b:CreateTexture(nil, "BORDER")
+        bgTex:SetSize(26, 26)
+        bgTex:SetPoint("CENTER", 0, 0)
+        bgTex:SetTexture("Interface\\Buttons\\WHITE8X8")
+        bgTex:SetVertexColor(0.05, 0.07, 0.11, 0.96)
+        if b.CreateMaskTexture then
+            local bgMask = b:CreateMaskTexture()
+            bgMask:SetAllPoints(bgTex)
+            bgMask:SetTexture("Interface\\CHARACTERFRAME\\TempPortraitAlphaMask", "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE")
+            bgTex:AddMaskTexture(bgMask)
+        end
+
+        b:SetHighlightTexture("Interface\\Minimap\\UI-Minimap-ZoomButton-Highlight", "ADD")
 
         local lbl = b:CreateFontString(nil, "OVERLAY", "GameFontNormal")
         lbl:SetPoint("CENTER", 0, 0)
@@ -4455,7 +4481,7 @@ local function ensureMinimapButton()
         end)
 
         b:SetScript("OnEnter", function(self)
-            self:SetBackdropBorderColor(COLORS.amber[1], COLORS.amber[2], COLORS.amber[3], 1)
+            if self._ring then self._ring:SetVertexColor(COLORS.amber[1], COLORS.amber[2], COLORS.amber[3], 1) end
             GameTooltip:SetOwner(self, "ANCHOR_LEFT")
             GameTooltip:AddLine("Vigilance  |cff64748bv" .. VG.VERSION .. "|r", 0.96, 0.36, 0.36)
             if VG.db and VG.db.pvpRecord then
@@ -4485,7 +4511,7 @@ local function ensureMinimapButton()
             GameTooltip:Show()
         end)
         b:SetScript("OnLeave", function(self)
-            self:SetBackdropBorderColor(COLORS.crimson[1], COLORS.crimson[2], COLORS.crimson[3], 1)
+            if self._ring then self._ring:SetVertexColor(COLORS.crimson[1], COLORS.crimson[2], COLORS.crimson[3], 0.95) end
             GameTooltip:Hide()
         end)
         minimapBtn = b
