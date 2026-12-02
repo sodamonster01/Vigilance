@@ -1,21 +1,196 @@
 local ADDON_NAME, VG = ...
 
-VG.VERSION = "0.7.1"
+VG.VERSION = "0.8.0"
 
 -- =========================================================================
--- SHOCKADIN MATCHUP TABLE (Tuned for Vaehl's Paladin)
+-- UNIVERSAL 9x9 CLASSIC VANILLA CLASS MATCHUP ENGINE (Auto-Detected)
 -- =========================================================================
-local MATCHUP = {
-    WARLOCK = { tier = "MEAN", label = "Warlock", short = "Lock", note = "Drain / Fear",       drainer = true  },
-    MAGE    = { tier = "MEAN", label = "Mage",    short = "Mage", note = "Kite / Nova",        drainer = false },
-    HUNTER  = { tier = "MEAN", label = "Hunter",  short = "Hunt", note = "Mana Drain / Kite",  drainer = true  },
-    PRIEST  = { tier = "MEAN", label = "Priest",  short = "Pri",  note = "Mana Burn / Dispel", drainer = true  },
-    DRUID   = { tier = "SLOG", label = "Druid",   short = "Dru",  note = "Root / Shift Slog",  drainer = false },
-    SHAMAN  = { tier = "SLOG", label = "Shaman",  short = "Sham", note = "Purge / Totem Slog", drainer = false },
-    ROGUE   = { tier = "GOOD", label = "Rogue",   short = "Rog",  note = "Plate / Bubble Food",drainer = false },
-    WARRIOR = { tier = "GOOD", label = "Warrior", short = "War",  note = "Holy Shock Brawl",   drainer = false },
-    PALADIN = { tier = "GOOD", label = "Paladin", short = "Pal",  note = "Mirror Brawl",       drainer = false },
+local CLASS_ORDER = {
+    "WARRIOR", "PALADIN", "HUNTER", "ROGUE", "PRIEST", "SHAMAN", "MAGE", "WARLOCK", "DRUID",
 }
+
+local CLASS_META = {
+    WARRIOR = { label = "Warrior", short = "War",  hex = "|cffc79c6e" },
+    PALADIN = { label = "Paladin", short = "Pal",  hex = "|cfff58cba" },
+    HUNTER  = { label = "Hunter",  short = "Hunt", hex = "|cffabd473" },
+    ROGUE   = { label = "Rogue",   short = "Rog",  hex = "|cfffff569" },
+    PRIEST  = { label = "Priest",  short = "Pri",  hex = "|cffffffff" },
+    SHAMAN  = { label = "Shaman",  short = "Sham", hex = "|cff0070de" },
+    MAGE    = { label = "Mage",    short = "Mage", hex = "|cff69ccf0" },
+    WARLOCK = { label = "Warlock", short = "Lock", hex = "|cff9482c9" },
+    DRUID   = { label = "Druid",   short = "Dru",  hex = "|cffff7d0a" },
+}
+
+local CLASS_BG_PROFILE = {
+    PALADIN = {
+        counterShort = "Drain",
+        counterFull  = "Mana Drainers (Lock/Hunt/Pri)",
+        hardVerdict  = "KITE / DRAIN HELL — Hug Pillars & Support",
+        goodVerdict  = "BRAWL LOBBY — Push Mid & Cleanse!",
+        mixedVerdict = "MIXED SKIRMISH — Pick Your Targets",
+    },
+    WARRIOR = {
+        counterShort = "Kiter",
+        counterFull  = "Hard Kiters (Mage/Hunt/Dru)",
+        hardVerdict  = "KITE / ROOT HELL — Stick With Healers",
+        goodVerdict  = "MELEE BRAWL — Charge & Cleave!",
+        mixedVerdict = "MIXED SKIRMISH — Save Intercept",
+    },
+    ROGUE = {
+        counterShort = "Anti-Stealth",
+        counterFull  = "Anti-Stealth / Plate (Hunt/Pal/Dru)",
+        hardVerdict  = "PLATE & FLARE LOBBY — Pick Backline",
+        goodVerdict  = "CLOTH FEAST — Hunt Backline!",
+        mixedVerdict = "MIXED SKIRMISH — Isolate & Vanish",
+    },
+    MAGE = {
+        counterShort = "Dispel",
+        counterFull  = "Dispel / Lockout (Lock/Pri/Sham)",
+        hardVerdict  = "DISPEL & LOCKOUT HELL — Play Range",
+        goodVerdict  = "MELEE TARGETS — Nova & Shatter!",
+        mixedVerdict = "MIXED SKIRMISH — Sheep & Control",
+    },
+    WARLOCK = {
+        counterShort = "Fear-Break",
+        counterFull  = "Fear Breakers (War/Rog/Sham)",
+        hardVerdict  = "FEAR-BREAK HEAVY — Play Peel & DoT",
+        goodVerdict  = "ROT LOBBY — Spread DoTs & Drain!",
+        mixedVerdict = "MIXED SKIRMISH — Coil & Pressure",
+    },
+    HUNTER = {
+        counterShort = "Sustain",
+        counterFull  = "DoT / Sustain (Lock/Pri/Dru)",
+        hardVerdict  = "DOT & SUSTAIN HEAVY — Max Range & Viper",
+        goodVerdict  = "OPEN FIELD — Kite & Pick Casters!",
+        mixedVerdict = "MIXED SKIRMISH — Trap & Control",
+    },
+    PRIEST = {
+        counterShort = "Lockdown",
+        counterFull  = "Lockdown / MS (War/Rog/Lock)",
+        hardVerdict  = "HEAVY LOCKDOWN — Hug Peel & Dispel",
+        goodVerdict  = "CASTER LOBBY — Dispel & Mana Burn!",
+        mixedVerdict = "MIXED SKIRMISH — Track Burns & Dispels",
+    },
+    SHAMAN = {
+        counterShort = "Rot/Stun",
+        counterFull  = "Rot / Stunlock (Lock/Rog/Hunt)",
+        hardVerdict  = "ROT & STUNLOCK HEAVY — Ground & Kite",
+        goodVerdict  = "PURGE FEAST — Strip Buffs & Burst!",
+        mixedVerdict = "MIXED SKIRMISH — Drop Totems & Purge",
+    },
+    DRUID = {
+        counterShort = "Purge",
+        counterFull  = "Dispel / Drain (Lock/Pri/Sham)",
+        hardVerdict  = "PURGE & BURN HEAVY — Play Pillar & Shift",
+        goodVerdict  = "MELEE & MAGE LOBBY — Root & Kite!",
+        mixedVerdict = "MIXED SKIRMISH — Shift & Outlast",
+    },
+}
+
+-- CLASS_MATRIX[myClass][enemyClass] = { tier = MEAN|SLOG|GOOD, note = tactical cue, counter = BG threat flag }
+local CLASS_MATRIX = {
+    PALADIN = {
+        WARLOCK = { tier = "MEAN", note = "Drain / Fear",         counter = true  },
+        MAGE    = { tier = "MEAN", note = "Kite / Nova",          counter = false },
+        HUNTER  = { tier = "MEAN", note = "Mana Drain / Kite",    counter = true  },
+        PRIEST  = { tier = "MEAN", note = "Mana Burn / Dispel",   counter = true  },
+        DRUID   = { tier = "SLOG", note = "Root / Shift Slog",    counter = false },
+        SHAMAN  = { tier = "SLOG", note = "Purge / Totem Slog",   counter = false },
+        ROGUE   = { tier = "GOOD", note = "Plate / Bubble Food",  counter = false },
+        WARRIOR = { tier = "GOOD", note = "Cleanse / Plate Brawl",counter = false },
+        PALADIN = { tier = "GOOD", note = "Mirror Brawl",         counter = false },
+    },
+    WARRIOR = {
+        MAGE    = { tier = "MEAN", note = "Root / Kite Hell",     counter = true  },
+        HUNTER  = { tier = "MEAN", note = "Deadzone / Trap Kite", counter = true  },
+        WARLOCK = { tier = "MEAN", note = "Fear / DoT Rot",       counter = false },
+        PALADIN = { tier = "MEAN", note = "Plate / Bubble Wall",  counter = false },
+        DRUID   = { tier = "SLOG", note = "Root / Bear Kite",     counter = true  },
+        SHAMAN  = { tier = "SLOG", note = "Frost Shock / Totems", counter = false },
+        PRIEST  = { tier = "SLOG", note = "Shield / Fear / Burn", counter = false },
+        ROGUE   = { tier = "GOOD", note = "Overpower / Plate",    counter = false },
+        WARRIOR = { tier = "GOOD", note = "Mirror Brawl",         counter = false },
+    },
+    ROGUE = {
+        PALADIN = { tier = "MEAN", note = "Plate / Bubble / BoP", counter = true  },
+        WARRIOR = { tier = "MEAN", note = "Overpower / Bleeds",   counter = false },
+        HUNTER  = { tier = "MEAN", note = "Flare / Mark / Kite",  counter = true  },
+        DRUID   = { tier = "MEAN", note = "Faerie Fire / Bear",   counter = true  },
+        WARLOCK = { tier = "SLOG", note = "Soul Link / DoTs",     counter = false },
+        SHAMAN  = { tier = "SLOG", note = "Stun Resist / Totems", counter = false },
+        ROGUE   = { tier = "SLOG", note = "Opener Mirror",        counter = false },
+        MAGE    = { tier = "GOOD", note = "Vanish / Sprint Pick", counter = false },
+        PRIEST  = { tier = "GOOD", note = "Kick / Burst Target",  counter = false },
+    },
+    MAGE = {
+        WARLOCK = { tier = "MEAN", note = "Felhunter / DoTs",     counter = true  },
+        HUNTER  = { tier = "MEAN", note = "Range / Viper / Pet",  counter = false },
+        PRIEST  = { tier = "MEAN", note = "Dispel / Mana Burn",   counter = true  },
+        DRUID   = { tier = "MEAN", note = "Shift Breaks Nova",    counter = false },
+        SHAMAN  = { tier = "SLOG", note = "Grounding / Purge",    counter = true  },
+        MAGE    = { tier = "SLOG", note = "Counterspell Mirror",  counter = false },
+        ROGUE   = { tier = "SLOG", note = "Sprint / Blind / Vanish", counter = false },
+        WARRIOR = { tier = "GOOD", note = "Nova / Kite Food",     counter = false },
+        PALADIN = { tier = "GOOD", note = "Poly / Kite Control",  counter = false },
+    },
+    WARLOCK = {
+        ROGUE   = { tier = "MEAN", note = "Kick / WotF / Burst",  counter = true  },
+        WARRIOR = { tier = "MEAN", note = "Berserker Fear Break", counter = true  },
+        SHAMAN  = { tier = "MEAN", note = "Tremor / Purge / Shock", counter = true },
+        HUNTER  = { tier = "SLOG", note = "Range / Viper / Pet",  counter = false },
+        PRIEST  = { tier = "SLOG", note = "Dispel / Shadow Ward", counter = false },
+        WARLOCK = { tier = "SLOG", note = "Drain / Fear Mirror",  counter = false },
+        MAGE    = { tier = "GOOD", note = "Felhunter / DoT Rot",  counter = false },
+        PALADIN = { tier = "GOOD", note = "Fear / Drain Control", counter = false },
+        DRUID   = { tier = "GOOD", note = "Curse / Fear Pressure",counter = false },
+    },
+    HUNTER = {
+        WARLOCK = { tier = "MEAN", note = "DoT / Fear / Pet",     counter = true  },
+        DRUID   = { tier = "MEAN", note = "Root / Travel / Bear", counter = true  },
+        PRIEST  = { tier = "MEAN", note = "Shield / Mana Burn",   counter = true  },
+        PALADIN = { tier = "SLOG", note = "Freedom / Bubble",     counter = false },
+        ROGUE   = { tier = "SLOG", note = "Deadzone / Blind",     counter = false },
+        SHAMAN  = { tier = "SLOG", note = "Frost Shock / Ground", counter = false },
+        HUNTER  = { tier = "SLOG", note = "Mirror Kite",          counter = false },
+        WARRIOR = { tier = "GOOD", note = "Trap / Aspect Kite",   counter = false },
+        MAGE    = { tier = "GOOD", note = "Outrange / Viper",     counter = false },
+    },
+    PRIEST = {
+        WARLOCK = { tier = "MEAN", note = "Felhunter / Fear / DoT", counter = true },
+        ROGUE   = { tier = "MEAN", note = "Kick / Wound / Burst", counter = true  },
+        WARRIOR = { tier = "MEAN", note = "Mortal Strike / Break",counter = true  },
+        HUNTER  = { tier = "SLOG", note = "Viper Sting / Range",  counter = false },
+        SHAMAN  = { tier = "SLOG", note = "Purge / Tremor / Shock", counter = false },
+        DRUID   = { tier = "SLOG", note = "Shift / Outlast",      counter = false },
+        PRIEST  = { tier = "SLOG", note = "Burn Mirror",          counter = false },
+        MAGE    = { tier = "GOOD", note = "Dispel / Burn / Ward", counter = false },
+        PALADIN = { tier = "GOOD", note = "Dispel / Mana Burn",   counter = false },
+    },
+    SHAMAN = {
+        WARLOCK = { tier = "MEAN", note = "Curse / Fear / DoTs",  counter = true  },
+        HUNTER  = { tier = "MEAN", note = "Viper / Outrange",     counter = true  },
+        ROGUE   = { tier = "MEAN", note = "Stunlock / Kick",      counter = true  },
+        PRIEST  = { tier = "SLOG", note = "Dispel / Mana Burn",   counter = false },
+        DRUID   = { tier = "SLOG", note = "Root / Outlast",       counter = false },
+        WARRIOR = { tier = "SLOG", note = "Mortal Strike / Burst",counter = false },
+        SHAMAN  = { tier = "SLOG", note = "Purge Mirror",         counter = false },
+        MAGE    = { tier = "GOOD", note = "Grounding / Purge",    counter = false },
+        PALADIN = { tier = "GOOD", note = "Purge / Totem Control",counter = false },
+    },
+    DRUID = {
+        WARLOCK = { tier = "MEAN", note = "Fear / DoT / Drain",   counter = true  },
+        PRIEST  = { tier = "MEAN", note = "Dispel / Mana Burn",   counter = true  },
+        SHAMAN  = { tier = "MEAN", note = "Purge / Frost Shock",  counter = true  },
+        HUNTER  = { tier = "SLOG", note = "Viper / Track / Kite", counter = false },
+        PALADIN = { tier = "SLOG", note = "Bubble / Cleanse Slog",counter = false },
+        DRUID   = { tier = "SLOG", note = "Attrition Mirror",     counter = false },
+        WARRIOR = { tier = "GOOD", note = "Root / Shift Kite",    counter = false },
+        MAGE    = { tier = "GOOD", note = "Shift Breaks Nova",    counter = false },
+        ROGUE   = { tier = "GOOD", note = "Faerie Fire / Bear",   counter = false },
+    },
+}
+
+local MATCHUP = CLASS_MATRIX.PALADIN -- fallback reference only; runtime uses getMatchup() per player class
 
 local COLORS = {
     bg      = { 0.043, 0.063, 0.090, 0.95 },
@@ -144,6 +319,40 @@ local function styleBox(frame, bg, border)
     frame:SetBackdropBorderColor(border[1], border[2], border[3], border[4] or 1)
 end
 
+local function attachTooltip(frame, tipProvider, anchor)
+    if not frame then return end
+    frame._tipProvider = tipProvider
+    frame._tipAnchor = anchor or "ANCHOR_TOP"
+    if not frame._tipHooked then
+        frame._tipHooked = true
+        frame:HookScript("OnEnter", function(self)
+            local p = self._tipProvider
+            if not p then return end
+            GameTooltip:SetOwner(self, self._tipAnchor or "ANCHOR_TOP")
+            if type(p) == "function" then
+                p(self)
+            elseif type(p) == "table" then
+                if p.title then
+                    GameTooltip:AddLine(p.title, 0.22, 0.74, 0.97)
+                end
+                if type(p.lines) == "table" then
+                    for _, line in ipairs(p.lines) do
+                        if type(line) == "table" then
+                            GameTooltip:AddLine(line[1], line[2] or 0.82, line[3] or 0.88, line[4] or 0.94, true)
+                        else
+                            GameTooltip:AddLine(tostring(line), 0.82, 0.88, 0.94, true)
+                        end
+                    end
+                end
+            end
+            GameTooltip:Show()
+        end)
+        frame:HookScript("OnLeave", function()
+            GameTooltip:Hide()
+        end)
+    end
+end
+
 local function makeButton(parent, label, w, h, onClick)
     local b = CreateFrame("Button", nil, parent, "BackdropTemplate")
     b:SetSize(w, h)
@@ -182,10 +391,39 @@ local function normKey(s)
     return s:lower():match("^%s*(.-)%s*$") or ""
 end
 
+local NON_BG_CITIES = {
+    ["ironforge"] = true,
+    ["stormwind city"] = true,
+    ["darnassus"] = true,
+    ["orgrimmar"] = true,
+    ["undercity"] = true,
+    ["thunder bluff"] = true,
+    ["shattrath city"] = true,
+    ["dalaran"] = true,
+    ["azeroth"] = true,
+}
+
 local function isInBattleground()
     if not IsInInstance then return false end
     local ok, inInst, instType = pcall(IsInInstance)
     return ok and inInst and instType == "pvp"
+end
+
+local function getBattlegroundName()
+    if not isInBattleground() then return nil end
+    if GetInstanceInfo then
+        local ok, instName, instType = pcall(GetInstanceInfo)
+        if ok and instType == "pvp" and type(instName) == "string" and instName ~= "" and not isSecret(instName) then
+            if not NON_BG_CITIES[normKey(instName)] then
+                return instName
+            end
+        end
+    end
+    local z = GetRealZoneText and safeCall(GetRealZoneText) or ""
+    if type(z) == "string" and z ~= "" and not NON_BG_CITIES[normKey(z)] then
+        return z
+    end
+    return nil
 end
 
 local function isInAnyInstance()
@@ -194,13 +432,100 @@ local function isInAnyInstance()
     return ok and inInst == true
 end
 
-local function getMatchup(classFile)
-    if type(classFile) == "string" then
-        local up = classFile:upper():gsub("%s+", "")
-        if MATCHUP[up] then return MATCHUP[up] end
+local cachedPlayerClass = nil
+
+local function getPlayerClassToken()
+    if cachedPlayerClass and CLASS_MATRIX[cachedPlayerClass] then
+        return cachedPlayerClass
     end
-    return { tier = "SLOG", label = tostring(classFile or "Unknown"), short = "?", note = "Unknown", drainer = false }
+    local _, cf = safeCall(UnitClass, "player")
+    if type(cf) == "string" then
+        local up = cf:upper():gsub("%s+", "")
+        if CLASS_MATRIX[up] then
+            cachedPlayerClass = up
+            return up
+        end
+    end
+    return "WARRIOR"
 end
+
+local function getPlayerCharKey()
+    local nm = safeCall(UnitName, "player") or "Player"
+    local rm = safeCall(GetRealmName) or "Forever"
+    return tostring(nm) .. "-" .. tostring(rm)
+end
+
+local function getCharMatchupOverrides(create)
+    if not VG.db then return nil end
+    if type(VG.db.matchupOverrides) ~= "table" then
+        if not create then return nil end
+        VG.db.matchupOverrides = {}
+    end
+    local key = getPlayerCharKey()
+    if type(VG.db.matchupOverrides[key]) ~= "table" then
+        if not create then return nil end
+        VG.db.matchupOverrides[key] = {}
+    end
+    return VG.db.matchupOverrides[key]
+end
+
+local function getBGProfile(classToken)
+    local myClass = classToken or getPlayerClassToken()
+    return CLASS_BG_PROFILE[myClass] or CLASS_BG_PROFILE.WARRIOR
+end
+
+local function normalizeClassToken(classFile)
+    if type(classFile) ~= "string" then return nil end
+    local up = classFile:upper():gsub("%s+", "")
+    if CLASS_META[up] then return up end
+    for tok, meta in pairs(CLASS_META) do
+        if meta.label:upper() == up or meta.short:upper() == up then
+            return tok
+        end
+    end
+    return nil
+end
+
+local function getMatchup(classFile, forcePlayerClass)
+    local tok = normalizeClassToken(classFile)
+    if tok then
+        local myClass = forcePlayerClass or getPlayerClassToken()
+        local row = CLASS_MATRIX[myClass] or MATCHUP
+        local base = row[tok]
+        local meta = CLASS_META[tok]
+        if base and meta then
+            local ov = (not forcePlayerClass) and getCharMatchupOverrides(false) or nil
+            local customTier = ov and ov[tok]
+            local tier = (customTier == "MEAN" or customTier == "SLOG" or customTier == "GOOD") and customTier or base.tier
+            return {
+                classToken  = tok,
+                tier        = tier,
+                defaultTier = base.tier,
+                overridden  = (customTier ~= nil and customTier ~= base.tier),
+                label       = meta.label,
+                short       = meta.short,
+                hex         = meta.hex,
+                note        = base.note,
+                counter     = base.counter and true or false,
+                drainer     = base.counter and true or false,
+            }
+        end
+    end
+    return {
+        classToken = nil, tier = "SLOG", defaultTier = "SLOG", overridden = false,
+        label = tostring(classFile or "Unknown"), short = "?", hex = "|cff94a3b8",
+        note = "Unknown", counter = false, drainer = false,
+    }
+end
+
+-- Expose for automated verification & optional cross-addon bridges
+VG.CLASS_ORDER = CLASS_ORDER
+VG.CLASS_META = CLASS_META
+VG.CLASS_MATRIX = CLASS_MATRIX
+VG.CLASS_BG_PROFILE = CLASS_BG_PROFILE
+VG.GetMatchup = getMatchup
+VG.GetPlayerClassToken = getPlayerClassToken
+VG.GetBGProfile = getBGProfile
 
 -- Forever 1.60.1 First+Last name resolver (UnitName returns only first name; GetUnitName(u,true) returns "First Last")
 local function getFullPlayerName(unit)
@@ -253,6 +578,7 @@ local function initDB()
     if type(VigilanceDB.traffic) ~= "table" then VigilanceDB.traffic = {} end
     if type(VigilanceDB.mapEvents) ~= "table" then VigilanceDB.mapEvents = {} end
     if type(VigilanceDB.mapMode) ~= "string" then VigilanceDB.mapMode = "ALL" end
+    if type(VigilanceDB.matchupOverrides) ~= "table" then VigilanceDB.matchupOverrides = {} end
     if VigilanceDB.showMinimap == nil then VigilanceDB.showMinimap = true end
     if type(VigilanceDB.minimapAngle) ~= "number" then VigilanceDB.minimapAngle = 144 end
     if type(VigilanceDB.pvpRecord) ~= "table" then VigilanceDB.pvpRecord = {} end
@@ -317,6 +643,40 @@ local function initDB()
         end
         pr.bg.matchLog = cleaned
         pr.bg.matches = #cleaned
+        pr.bg.kills = totKB
+        pr.bg.hks = totHK
+        pr.bg.deaths = totD
+        pr.bg.wins = totW
+        pr.bg.losses = totL
+    end
+
+    -- Cleanup any phantom non-BG city entries (e.g. stale "Ironforge" 0/0/0 LIVE logged during BG load/exit transition)
+    local nowT = time()
+    local hadPhantom = false
+    local prunedBG = {}
+    for _, m in ipairs(pr.bg.matchLog) do
+        if type(m) == "table" then
+            local hasStats = ((m.kb or 0) > 0 or (m.hk or 0) > 0 or (m.deaths or 0) > 0 or (m.dmg or 0) > 0 or (m.heal or 0) > 0)
+            local isCity = NON_BG_CITIES[normKey(m.bgName or "")] and true or false
+            local isStaleEmptyLive = (m.result == "LIVE") and (not hasStats) and ((nowT - (m.updatedAt or m.t or 0)) > 2700)
+            if (isCity and not hasStats) or isStaleEmptyLive then
+                hadPhantom = true
+            else
+                table.insert(prunedBG, m)
+            end
+        end
+    end
+    if hadPhantom then
+        local totKB, totHK, totD, totW, totL = 0, 0, 0, 0, 0
+        for _, m in ipairs(prunedBG) do
+            totKB = totKB + (m.kb or 0)
+            totHK = totHK + (m.hk or 0)
+            totD  = totD  + (m.deaths or 0)
+            if m.result == "WIN" then totW = totW + 1
+            elseif m.result == "LOSS" then totL = totL + 1 end
+        end
+        pr.bg.matchLog = prunedBG
+        pr.bg.matches = #prunedBG
         pr.bg.kills = totKB
         pr.bg.hks = totHK
         pr.bg.deaths = totD
@@ -848,18 +1208,19 @@ function VG.ToggleMapPreview()
     px = px or 0.38
     py = py or 0.32
     local z = getCurrentZone()
+    local me = safeCall(UnitName, "player") or "You"
     local now = time()
     local clamp = function(v) return math.max(0.08, math.min(0.92, v)) end
     mapPreviewEvents = {
-        { t = now - 120,  kind = "PVP_KILL",  mapID = mapID, x = clamp(px + 0.04), y = clamp(py - 0.03), zone = z, who = "Kragthar Bloodfang", class = "Hunter", level = 36, myLvl = 35, char = "Vigil", isPreview = true },
-        { t = now - 360,  kind = "PVP_DEATH", mapID = mapID, x = clamp(px - 0.05), y = clamp(py + 0.04), zone = z, who = "Bwajamon Husher",    class = "Priest", level = 48, myLvl = 35, char = "Vigil", isPreview = true },
-        { t = now - 900,  kind = "PVE_DEATH", mapID = mapID, x = clamp(px + 0.02), y = clamp(py + 0.06), zone = z, myLvl = 35, char = "Vigil", isPreview = true },
-        { t = now - 1800, kind = "PVP_FIGHT", mapID = mapID, x = clamp(px - 0.03), y = clamp(py - 0.05), zone = z, who = "Keymaster Vinz",     class = "Warlock", level = 37, myLvl = 35, char = "Vigil", isPreview = true },
+        { t = now - 120,  kind = "PVP_KILL",  mapID = mapID, x = clamp(px + 0.04), y = clamp(py - 0.03), zone = z, who = "Kragthar Bloodfang", class = "Hunter", level = 36, myLvl = 35, char = me, isPreview = true },
+        { t = now - 360,  kind = "PVP_DEATH", mapID = mapID, x = clamp(px - 0.05), y = clamp(py + 0.04), zone = z, who = "Bwajamon Husher",    class = "Priest", level = 48, myLvl = 35, char = me, isPreview = true },
+        { t = now - 900,  kind = "PVE_DEATH", mapID = mapID, x = clamp(px + 0.02), y = clamp(py + 0.06), zone = z, myLvl = 35, char = me, isPreview = true },
+        { t = now - 1800, kind = "PVP_FIGHT", mapID = mapID, x = clamp(px - 0.03), y = clamp(py - 0.05), zone = z, who = "Keymaster Vinz",     class = "Warlock", level = 37, myLvl = 35, char = me, isPreview = true },
         -- Extra sample zones so zooming out to Continent shows multi-zone heat bubbles!
-        { t = now - 2400, kind = "PVP_DEATH", mapID = 1441, x = 0.45, y = 0.52, zone = "Thousand Needles", who = "Bwajamon Husher", class = "Priest", level = 48, myLvl = 35, char = "Vigil", isPreview = true },
-        { t = now - 2600, kind = "PVP_KILL",  mapID = 1441, x = 0.50, y = 0.55, zone = "Thousand Needles", who = "Shadow Priest",   class = "Priest", level = 33, myLvl = 35, char = "Vigil", isPreview = true },
-        { t = now - 3200, kind = "PVP_FIGHT", mapID = 1446, x = 0.51, y = 0.29, zone = "Tanaris",          who = "Dr Freeze",       class = "Mage",   level = 45, myLvl = 35, char = "Vigil", isPreview = true },
-        { t = now - 3600, kind = "PVP_KILL",  mapID = 1431, x = 0.61, y = 0.44, zone = "Duskwood",         who = "Stabbinz Quick",  class = "Rogue",  level = 30, myLvl = 30, char = "Vigil", isPreview = true },
+        { t = now - 2400, kind = "PVP_DEATH", mapID = 1441, x = 0.45, y = 0.52, zone = "Thousand Needles", who = "Bwajamon Husher", class = "Priest", level = 48, myLvl = 35, char = me, isPreview = true },
+        { t = now - 2600, kind = "PVP_KILL",  mapID = 1441, x = 0.50, y = 0.55, zone = "Thousand Needles", who = "Shadow Priest",   class = "Priest", level = 33, myLvl = 35, char = me, isPreview = true },
+        { t = now - 3200, kind = "PVP_FIGHT", mapID = 1446, x = 0.51, y = 0.29, zone = "Tanaris",          who = "Dr Freeze",       class = "Mage",   level = 45, myLvl = 35, char = me, isPreview = true },
+        { t = now - 3600, kind = "PVP_KILL",  mapID = 1431, x = 0.61, y = 0.44, zone = "Duskwood",         who = "Stabbinz Quick",  class = "Rogue",  level = 30, myLvl = 30, char = me, isPreview = true },
     }
     print("|cff38bdf8[Vigilance]|r Map preview ON — press M to see zone pins & right-click to zoom out for continent heat bubbles! Run /vig maptest again to clear.")
     if refreshMapOverlay then refreshMapOverlay() end
@@ -921,6 +1282,7 @@ getCombinedTrafficZones = function()
                 totalMins = totM,
                 totalEnemies = totE,
                 ratePerHr = (totE / totM) * 60,
+                lowSample = (totM < 10),
                 blocks = blocks,
                 hours = hours,
                 peakHr = peakHr,
@@ -931,6 +1293,7 @@ getCombinedTrafficZones = function()
         end
     end
     table.sort(list, function(a, b)
+        if a.lowSample ~= b.lowSample then return not a.lowSample end
         if a.ratePerHr ~= b.ratePerHr then return a.ratePerHr > b.ratePerHr end
         if a.totalEnemies ~= b.totalEnemies then return a.totalEnemies > b.totalEnemies end
         return a.totalMins > b.totalMins
@@ -1868,13 +2231,60 @@ end
 -- 2. GRUDGE BOOK, KILL LOG, BG LOG, TRAFFIC & ENCOUNTER HISTORY (/vig book)
 -- =========================================================================
 local bookFrame = nil
-local bookTab = "GRUDGES" -- GRUDGES | KILLS | BGLOG | TRAFFIC | HISTORY
+local bookTab = "GRUDGES" -- GRUDGES | KILLS | BGLOG | TRAFFIC | MATCHUPS | HISTORY
 local killSubTab = "KILLS" -- KILLS | DEATHS
+
+local NEXT_TIER = { MEAN = "SLOG", SLOG = "GOOD", GOOD = "MEAN" }
+
+local function tallyWorldClassRecord()
+    local stats = {}
+    for _, tok in ipairs(CLASS_ORDER) do
+        stats[tok] = { w = 0, l = 0 }
+    end
+    if not VG.db then return stats end
+    for _, kr in ipairs(VG.db.kills or {}) do
+        if type(kr) == "table" then
+            local tok = normalizeClassToken(kr.classFile or kr.classLabel)
+            if tok and stats[tok] then
+                stats[tok].w = stats[tok].w + 1
+            end
+        end
+    end
+    local dlog = VG.db.pvpRecord and VG.db.pvpRecord.world and VG.db.pvpRecord.world.deathLog
+    for _, dr in ipairs(dlog or {}) do
+        if type(dr) == "table" then
+            local tok = normalizeClassToken(dr.classFile or dr.classLabel)
+            if tok and stats[tok] then
+                stats[tok].l = stats[tok].l + 1
+            end
+        end
+    end
+    return stats
+end
+
+local function applyMatchupChangeToLiveHUD()
+    for _, rec in pairs(threats) do
+        if type(rec) == "table" and rec.classFile then
+            local m = getMatchup(rec.classFile)
+            rec.matchupTier = m.tier
+            rec.note = m.note
+            if not rec.isRun then
+                rec.tier = m.tier
+            end
+        end
+    end
+    renderThreats()
+    if isInBattleground() and VG.RefreshBGForecast then
+        VG.RefreshBGForecast()
+    elseif previewActive and VG.ShowPreview then
+        VG.ShowPreview()
+    end
+end
 
 local function buildBookFrame()
     if bookFrame then return bookFrame end
     local f = CreateFrame("Frame", "VigilanceBookFrame", UIParent, "BackdropTemplate")
-    f:SetSize(548, 392)
+    f:SetSize(608, 454)
     f:SetPoint("CENTER", UIParent, "CENTER", 0, 20)
     f:SetFrameStrata("HIGH")
     f:SetToplevel(true)
@@ -1897,44 +2307,96 @@ local function buildBookFrame()
     title:SetPoint("LEFT", 10, 0)
     title:SetFont(STANDARD_TEXT_FONT, 11, "OUTLINE")
     title:SetTextColor(COLORS.cyan[1], COLORS.cyan[2], COLORS.cyan[3], 1)
-    title:SetText("VIGILANCE  |cff64748b// GRUDGE BOOK & PVP RECORD|r")
+    title:SetText("VIGILANCE  |cff64748b// GRUDGE BOOK, MATCHUPS & PVP RECORD|r")
 
     local closeBtn = makeButton(hdr, "×", 20, 18, function() f:Hide() end)
     closeBtn:SetPoint("RIGHT", -5, 0)
 
-    local tabGrudges = makeButton(f, "RIVALS", 72, 20, function()
+    local tabGrudges = makeButton(f, "RIVALS", 62, 20, function()
         bookTab = "GRUDGES"
         refreshBookFrame()
     end)
     tabGrudges:SetPoint("TOPLEFT", 10, -35)
+    attachTooltip(tabGrudges, {
+        title = "Rivals & Truces (Grudge Book)",
+        lines = {
+            "Your personal Kill-on-Sight (Rival) and friendly (Truce) list.",
+            "Rivals trigger a bright gold alert + chime whenever they appear near you.",
+            "Tip: Right-click any enemy on your radar HUD or use /vig rival <note>.",
+        },
+    })
     f._tabGrudges = tabGrudges
 
-    local tabKills = makeButton(f, "WORLD PVP", 90, 20, function()
+    local tabKills = makeButton(f, "WORLD", 88, 20, function()
         bookTab = "KILLS"
         refreshBookFrame()
     end)
     tabKills:SetPoint("LEFT", tabGrudges, "RIGHT", 4, 0)
+    attachTooltip(tabKills, {
+        title = "World PvP Kills & Deaths",
+        lines = {
+            "Open-world PvP history (Kills / Deaths).",
+            "Strictly separated from Battlegrounds — and PvE mob deaths never count.",
+            "Use the top-right toggle button to switch between Kills and Deaths.",
+        },
+    })
     f._tabKills = tabKills
 
-    local tabBG = makeButton(f, "BG LOG", 74, 20, function()
+    local tabBG = makeButton(f, "BG LOG", 70, 20, function()
         bookTab = "BGLOG"
         refreshBookFrame()
     end)
     tabBG:SetPoint("LEFT", tabKills, "RIGHT", 4, 0)
+    attachTooltip(tabBG, {
+        title = "Battleground Match Log",
+        lines = {
+            "Match-by-match record for Warsong Gulch, Arathi Basin, and Alterac Valley.",
+            "Tracks Killing Blows (KB), Honorable Kills (HK), Deaths, Damage, Healing, and W-L.",
+        },
+    })
     f._tabBG = tabBG
 
-    local tabTraffic = makeButton(f, "TRAFFIC", 62, 20, function()
+    local tabTraffic = makeButton(f, "TRAFFIC", 60, 20, function()
         bookTab = "TRAFFIC"
         refreshBookFrame()
     end)
     tabTraffic:SetPoint("LEFT", tabBG, "RIGHT", 4, 0)
+    attachTooltip(tabTraffic, {
+        title = "Zone Enemy Traffic Forecast",
+        lines = {
+            "Measures how many unique enemy players you spot per hour in each zone.",
+            "Broken down by time of day (Night / Morn / Aftn / Prime) so you know when a zone is hot or quiet.",
+        },
+    })
     f._tabTraffic = tabTraffic
 
-    local tabHist = makeButton(f, "ENCOUNTERS", 82, 20, function()
+    local tabMatchups = makeButton(f, "MATCHUPS", 76, 20, function()
+        bookTab = "MATCHUPS"
+        refreshBookFrame()
+    end)
+    tabMatchups:SetPoint("LEFT", tabTraffic, "RIGHT", 4, 0)
+    attachTooltip(tabMatchups, {
+        title = "Class 1v1 Matchup Ratings",
+        lines = {
+            "Shows how tough each enemy class is for your current character.",
+            "MEAN = dangerous counter  ·  SLOG = even/long fight  ·  GOOD = favorable for you.",
+            "Click any class's tier button to customize ratings for your specific spec.",
+        },
+    })
+    f._tabMatchups = tabMatchups
+
+    local tabHist = makeButton(f, "SEEN", 52, 20, function()
         bookTab = "HISTORY"
         refreshBookFrame()
     end)
-    tabHist:SetPoint("LEFT", tabTraffic, "RIGHT", 4, 0)
+    tabHist:SetPoint("LEFT", tabMatchups, "RIGHT", 4, 0)
+    attachTooltip(tabHist, {
+        title = "Recently Spotted Enemies",
+        lines = {
+            "Rolling log of the last 300 enemy players your radar spotted in the open world.",
+            "Tracks repeat sightings and whether they moved from another zone.",
+        },
+    })
     f._tabHist = tabHist
 
     local helpLbl = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
@@ -1950,8 +2412,35 @@ local function buildBookFrame()
     end)
     killSubBtn:SetPoint("RIGHT", f, "TOPRIGHT", -10, -45)
     killSubBtn._label:SetFont(STANDARD_TEXT_FONT, 8, "")
+    attachTooltip(killSubBtn, function()
+        if killSubTab == "DEATHS" then
+            GameTooltip:AddLine("Switch to World PvP Kills", 0.22, 0.74, 0.97)
+            GameTooltip:AddLine("View enemy players you defeated in the open world.", 0.82, 0.88, 0.94, true)
+        else
+            GameTooltip:AddLine("Switch to World PvP Deaths", 0.96, 0.36, 0.36)
+            GameTooltip:AddLine("View enemy players who killed you in the open world (PvE deaths are never listed).", 0.82, 0.88, 0.94, true)
+        end
+    end)
     killSubBtn:Hide()
     f._killSubBtn = killSubBtn
+
+    local resetMatchBtn = makeButton(f, "Reset Defaults", 86, 18, function()
+        if VG.db and type(VG.db.matchupOverrides) == "table" then
+            VG.db.matchupOverrides[getPlayerCharKey()] = nil
+        end
+        applyMatchupChangeToLiveHUD()
+        refreshBookFrame()
+    end)
+    resetMatchBtn:SetPoint("RIGHT", f, "TOPRIGHT", -10, -45)
+    resetMatchBtn._label:SetFont(STANDARD_TEXT_FONT, 8, "")
+    attachTooltip(resetMatchBtn, {
+        title = "Reset Matchup Defaults",
+        lines = {
+            "Clears your custom MEAN / SLOG / GOOD overrides for this character and restores the default class matrix.",
+        },
+    })
+    resetMatchBtn:Hide()
+    f._resetMatchBtn = resetMatchBtn
 
     -- Persistent Separated World PvP vs. Battlegrounds K/D Record Strip
     local recBar = CreateFrame("Frame", nil, f, "BackdropTemplate")
@@ -1987,7 +2476,8 @@ local function buildBookFrame()
             string.format("%dW - %dL (%d matches)", b.wins or 0, b.losses or 0, b.matches or 0),
             0.75, 0.82, 0.90, 0.89, 0.92, 0.96)
         GameTooltip:AddLine(" ")
-        GameTooltip:AddLine("PvE deaths never count toward your World PvP death total.", 0.55, 0.65, 0.75, true)
+        GameTooltip:AddLine("KB = Killing Blows (final hit)  ·  HK = Honorable Kills (team assists)", 0.72, 0.80, 0.88, true)
+        GameTooltip:AddLine("K/D = Kills (or KB) divided by Deaths. PvE deaths never count.", 0.55, 0.65, 0.75, true)
         GameTooltip:Show()
     end)
     recBar:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -1995,10 +2485,10 @@ local function buildBookFrame()
 
     local sf = CreateFrame("ScrollFrame", nil, f, "UIPanelScrollFrameTemplate")
     sf:SetPoint("TOPLEFT", 10, -89)
-    sf:SetPoint("BOTTOMRIGHT", -28, 10)
+    sf:SetPoint("BOTTOMRIGHT", -28, 38)
     if sf.SetClipsChildren then sf:SetClipsChildren(true) end
     local content = CreateFrame("Frame", nil, sf)
-    content:SetSize(504, 1)
+    content:SetSize(564, 1)
     sf:SetScrollChild(content)
     f._content = content
     f._rows = {}
@@ -2008,6 +2498,96 @@ local function buildBookFrame()
     emptyLbl:SetTextColor(COLORS.muted[1], COLORS.muted[2], COLORS.muted[3], 1)
     emptyLbl:Hide()
     f._empty = emptyLbl
+
+    -- Bottom Quick-Settings Bar (zero slash commands required for new users!)
+    local cfgBar = CreateFrame("Frame", nil, f, "BackdropTemplate")
+    cfgBar:SetHeight(24)
+    cfgBar:SetPoint("BOTTOMLEFT", 10, 8)
+    cfgBar:SetPoint("BOTTOMRIGHT", -10, 8)
+    styleBox(cfgBar, COLORS.panel, COLORS.border)
+
+    local clsHit = CreateFrame("Frame", nil, cfgBar)
+    clsHit:SetPoint("LEFT", 4, 0)
+    clsHit:SetSize(215, 22)
+    clsHit:EnableMouse(true)
+
+    local clsLbl = clsHit:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    clsLbl:SetPoint("LEFT", 4, 0)
+    clsLbl:SetFont(STANDARD_TEXT_FONT, 9, "OUTLINE")
+    cfgBar._cls = clsLbl
+
+    attachTooltip(clsHit, function()
+        local myTok = getPlayerClassToken()
+        local myMeta = CLASS_META[myTok]
+        local prof = getBGProfile(myTok)
+        GameTooltip:AddLine("Active Character Profile: " .. ((myMeta and myMeta.label) or myTok), 0.22, 0.74, 0.97)
+        if prof and prof.counterShort and prof.counterShort ~= "" then
+            GameTooltip:AddDoubleLine("Primary Threat Archetype:", prof.counterShort, 0.75, 0.82, 0.90, 0.96, 0.84, 0.30)
+        end
+        GameTooltip:AddLine("Vigilance automatically adapts Matchup tiers and Radar danger badges to whichever character you are playing.", 0.82, 0.88, 0.94, true)
+    end)
+
+    local previewBtn = makeButton(cfgBar, "Preview HUD", 76, 18, function()
+        if VG.ShowPreview then VG.ShowPreview() end
+    end)
+    previewBtn:SetPoint("RIGHT", -4, 0)
+    previewBtn._label:SetFont(STANDARD_TEXT_FONT, 8, "")
+    attachTooltip(previewBtn, {
+        title = "Preview Radar HUD",
+        lines = {
+            "Shows sample enemy threat cards on screen so you can see how alerts look and drag the HUD wherever you want.",
+        },
+    })
+
+    local radarBtn = makeButton(cfgBar, "Radar: ON", 68, 18, function()
+        if not VG.db then return end
+        VG.db.enabled = not VG.db.enabled
+        if not VG.db.enabled and threatFrame then threatFrame:Hide() end
+        refreshBookFrame()
+    end)
+    radarBtn:SetPoint("RIGHT", previewBtn, "LEFT", -4, 0)
+    radarBtn._label:SetFont(STANDARD_TEXT_FONT, 8, "")
+    attachTooltip(radarBtn, function()
+        local on = VG.db and VG.db.enabled
+        GameTooltip:AddLine("Enemy Radar: " .. (on and "ON" or "OFF"), on and 0.20 or 0.96, on and 0.83 or 0.36, on and 0.60 or 0.36)
+        GameTooltip:AddLine("Master toggle for the live nearby-enemy radar HUD and open-world traffic tracking.", 0.82, 0.88, 0.94, true)
+    end)
+    cfgBar._radarBtn = radarBtn
+
+    local soundBtn = makeButton(cfgBar, "Sound: ON", 68, 18, function()
+        if not VG.db then return end
+        VG.db.sound = not VG.db.sound
+        refreshBookFrame()
+    end)
+    soundBtn:SetPoint("RIGHT", radarBtn, "LEFT", -4, 0)
+    soundBtn._label:SetFont(STANDARD_TEXT_FONT, 8, "")
+    attachTooltip(soundBtn, function()
+        local on = VG.db and VG.db.sound
+        GameTooltip:AddLine("Alert Sound: " .. (on and "ON" or "OFF"), on and 0.20 or 0.96, on and 0.83 or 0.36, on and 0.60 or 0.36)
+        GameTooltip:AddLine("Plays an audio chime when a dangerous enemy, Twink, or Rival enters your radar.", 0.82, 0.88, 0.94, true)
+    end)
+    cfgBar._soundBtn = soundBtn
+
+    local filterBtn = makeButton(cfgBar, "Filter: >=Lvl", 82, 18, function()
+        if not VG.db then return end
+        VG.db.onlyAtOrAbove = not VG.db.onlyAtOrAbove
+        refreshBookFrame()
+    end)
+    filterBtn:SetPoint("RIGHT", soundBtn, "LEFT", -4, 0)
+    filterBtn._label:SetFont(STANDARD_TEXT_FONT, 8, "")
+    attachTooltip(filterBtn, function()
+        local highOnly = VG.db and VG.db.onlyAtOrAbove
+        GameTooltip:AddLine(highOnly and "Radar Filter: Equal or Higher Level (>=Lvl)" or "Radar Filter: ALL Enemy Levels", 0.22, 0.74, 0.97)
+        if highOnly then
+            GameTooltip:AddLine("Only alerts on enemies at or above your level (lower-level enemies are ignored unless marked Rival).", 0.82, 0.88, 0.94, true)
+        else
+            GameTooltip:AddLine("Alerts on every enemy player spotted nearby, regardless of their level.", 0.82, 0.88, 0.94, true)
+        end
+        GameTooltip:AddLine("Click to toggle between ALL and >=Lvl.", 0.58, 0.64, 0.72)
+    end)
+    cfgBar._filterBtn = filterBtn
+
+    f._cfgBar = cfgBar
 
     f:Hide()
     bookFrame = f
@@ -2031,8 +2611,23 @@ refreshBookFrame = function()
         f._tabBG._label:SetText(#bgLog > 0 and string.format("BG LOG (%d)", #bgLog) or "BG LOG")
     end
     if f._tabTraffic then f._tabTraffic:SetActive(bookTab == "TRAFFIC") end
+    if f._tabMatchups then f._tabMatchups:SetActive(bookTab == "MATCHUPS") end
     f._tabHist:SetActive(bookTab == "HISTORY")
     f._tabKills._label:SetText(string.format("WORLD (%d/%d)", wRec.kills or 0, wRec.deaths or 0))
+
+    if f._cfgBar then
+        local myTok = getPlayerClassToken()
+        local myMeta = CLASS_META[myTok]
+        local prof = getBGProfile(myTok)
+        f._cfgBar._cls:SetText(string.format("|cff64748bCLASS:|r %s%s|r  |cff64748b(%s)|r",
+            (myMeta and myMeta.hex) or "|cffffffff", (myMeta and myMeta.label) or myTok, prof.counterShort or ""))
+        f._cfgBar._filterBtn._label:SetText(VG.db.onlyAtOrAbove and "Filter: >=Lvl" or "Filter: ALL")
+        f._cfgBar._filterBtn:SetActive(not VG.db.onlyAtOrAbove)
+        f._cfgBar._soundBtn._label:SetText(VG.db.sound and "Sound: ON" or "Sound: OFF")
+        f._cfgBar._soundBtn:SetActive(VG.db.sound and true or false)
+        f._cfgBar._radarBtn._label:SetText(VG.db.enabled and "Radar: ON" or "Radar: OFF")
+        f._cfgBar._radarBtn:SetActive(VG.db.enabled and true or false)
+    end
 
     if f._recBar then
         f._recBar._world:SetText(string.format("|cff38bdf8WORLD:|r |cff34d399%dK|r - |cfff87171%dD|r |cff94a3b8(%s K/D)|r",
@@ -2055,7 +2650,10 @@ refreshBookFrame = function()
             end
         end
     end
-    f._helpLbl:SetShown(bookTab ~= "KILLS")
+    if f._resetMatchBtn then
+        f._resetMatchBtn:SetShown(bookTab == "MATCHUPS")
+    end
+    f._helpLbl:SetShown(bookTab ~= "KILLS" and bookTab ~= "MATCHUPS")
 
     for _, r in ipairs(f._rows) do r:Hide() end
     local items = {}
@@ -2147,6 +2745,26 @@ refreshBookFrame = function()
             table.insert(items, { kind = "TRAFFIC", rec = z, name = z.zone })
         end
         f._helpLbl:SetText(string.format("%d zones · %.1fh", #zlist, totM / 60))
+    elseif bookTab == "MATCHUPS" then
+        local classWL = tallyWorldClassRecord()
+        for _, tok in ipairs(CLASS_ORDER) do
+            local m = getMatchup(tok)
+            local wl = classWL[tok] or { w = 0, l = 0 }
+            table.insert(items, {
+                kind = "MATCHUP",
+                classToken = tok,
+                matchup = m,
+                wins = wl.w,
+                losses = wl.l,
+                name = m.label,
+            })
+        end
+        table.sort(items, function(a, b)
+            local ta = TIER_ORDER[a.matchup.tier] or 2
+            local tb = TIER_ORDER[b.matchup.tier] or 2
+            if ta ~= tb then return ta < tb end
+            return a.name < b.name
+        end)
     else
         f._helpLbl:SetText("Capped 300 · R-Click HUD")
         for k, s in pairs(VG.db.seen or {}) do
@@ -2198,7 +2816,7 @@ refreshBookFrame = function()
         local r = f._rows[i]
         if not r then
             r = CreateFrame("Frame", nil, f._content, "BackdropTemplate")
-            r:SetSize(504, rowH)
+            r:SetSize(564, rowH)
             r:EnableMouse(true)
             r._top = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
             r._top:SetPoint("TOPLEFT", 8, -5)
@@ -2253,6 +2871,8 @@ refreshBookFrame = function()
         elseif bookTab == "TRAFFIC" and it.rec then
             if it.rec.zone == curZoneNow then
                 bc = COLORS.cyan
+            elseif it.rec.lowSample then
+                bc = COLORS.border
             elseif (it.rec.ratePerHr or 0) >= 4 then
                 bc = COLORS.crimson
             elseif (it.rec.ratePerHr or 0) >= 1 then
@@ -2260,8 +2880,14 @@ refreshBookFrame = function()
             else
                 bc = COLORS.emerald
             end
+        elseif bookTab == "MATCHUPS" and it.matchup then
+            bc = TIER_COLOR[it.matchup.tier] or COLORS.border
         end
         styleBox(r, COLORS.panel, bc)
+        attachTooltip(r._win, nil)
+        attachTooltip(r._loss, nil)
+        attachTooltip(r._act, nil)
+        attachTooltip(r._del, nil)
 
         if bookTab == "GRUDGES" then
             local badge = isRival and "|cffffd700[RIVAL]|r " or "|cff38bdf8[TRUCE]|r "
@@ -2280,18 +2906,34 @@ refreshBookFrame = function()
                         refreshBookFrame()
                     end
                 end)
+                attachTooltip(r._win, {
+                    title = "Add +1 Win",
+                    lines = { "Manually record a victory against this rival (auto-increments on World PvP kills too)." },
+                })
                 r._loss:SetScript("OnClick", function()
                     if VG.db.grudges[it.key] then
                         VG.db.grudges[it.key].losses = (VG.db.grudges[it.key].losses or 0) + 1
                         refreshBookFrame()
                     end
                 end)
+                attachTooltip(r._loss, {
+                    title = "Add +1 Loss",
+                    lines = { "Manually record a loss against this rival (auto-increments when they kill you too)." },
+                })
             else
                 r._win:Hide()
                 r._loss:Hide()
             end
             r._act:Show()
             r._act._label:SetText(isRival and "Truce" or "Rival")
+            attachTooltip(r._act, {
+                title = isRival and "Mark as Truce" or "Mark as Rival",
+                lines = {
+                    isRival
+                        and "Downgrades from Kill-on-Sight Rival to friendly Truce (silences alarm chime)."
+                        or "Upgrades to Kill-on-Sight Rival (bright gold radar highlight + chime).",
+                },
+            })
             r._act:SetScript("OnClick", function()
                 local nextTag = isRival and "TRUCE" or "RIVAL"
                 if it.kind == "GUILD" then
@@ -2303,6 +2945,10 @@ refreshBookFrame = function()
                 refreshBookFrame()
             end)
             r._del:Show()
+            attachTooltip(r._del, {
+                title = "Remove Entry",
+                lines = { "Deletes this player or guild from your Grudge Book." },
+            })
             r._del:SetScript("OnClick", function()
                 if it.kind == "GUILD" then
                     VG.db.guildGrudges[it.key] = nil
@@ -2312,6 +2958,23 @@ refreshBookFrame = function()
                 renderThreats()
                 refreshBookFrame()
             end)
+            r:SetScript("OnEnter", function(self)
+                GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                GameTooltip:AddLine((isRival and "[RIVAL] " or "[TRUCE] ") .. tostring(it.name), isRival and 1.00 or 0.22, isRival and 0.84 or 0.74, isRival and 0.00 or 0.97)
+                if it.sub ~= "" then GameTooltip:AddLine(it.sub, 0.72, 0.80, 0.88) end
+                if it.kind == "PLAYER" then
+                    GameTooltip:AddDoubleLine("Head-to-Head Record:", string.format("%dW - %dL", w, l), 0.75, 0.82, 0.90, 0.20, 0.83, 0.60)
+                end
+                if it.note ~= "" then
+                    GameTooltip:AddLine("Note: \"" .. it.note .. "\"", 1.00, 0.84, 0.00, true)
+                end
+                GameTooltip:AddLine(" ")
+                GameTooltip:AddLine(isRival
+                    and "Rivals always alert on your Radar HUD (even if below your level filter)."
+                    or "Truces appear in calm blue on your Radar HUD without playing an alarm.", 0.58, 0.66, 0.76, true)
+                GameTooltip:Show()
+            end)
+            r:SetScript("OnLeave", function() GameTooltip:Hide() end)
         elseif bookTab == "KILLS" and it.kind == "WDEATH" and it.rec then
             r._win:Hide()
             r._loss:Hide()
@@ -2325,6 +2988,10 @@ refreshBookFrame = function()
             r._bot:SetText(string.format("%s · %s", locStr, formatAgo(dr.t)))
             r._act:Show()
             r._act._label:SetText(isRival and "Clear" or "Rival")
+            attachTooltip(r._act, {
+                title = isRival and "Clear Rival Tag" or "Add to Rivals",
+                lines = { isRival and "Removes this player from your Grudge Book." or "Flags this killer as a Kill-on-Sight Rival on your Radar HUD." },
+            })
             r._act:SetScript("OnClick", function()
                 if isRival then
                     setPlayerGrudge(dr.killer, nil)
@@ -2335,6 +3002,10 @@ refreshBookFrame = function()
                 refreshBookFrame()
             end)
             r._del:Show()
+            attachTooltip(r._del, {
+                title = "Delete Death Entry",
+                lines = { "Removes this death from your log and decrements your World PvP death count by 1." },
+            })
             r._del:SetScript("OnClick", function()
                 if VG.db.pvpRecord and VG.db.pvpRecord.world and VG.db.pvpRecord.world.deathLog then
                     table.remove(VG.db.pvpRecord.world.deathLog, it.deathIdx)
@@ -2342,6 +3013,18 @@ refreshBookFrame = function()
                 end
                 refreshBookFrame()
             end)
+            r:SetScript("OnEnter", function(self)
+                GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                GameTooltip:AddLine("World PvP Death — " .. tostring(dr.killer or "Enemy Player"), 0.96, 0.36, 0.36)
+                if dr.guild and dr.guild ~= "" then
+                    GameTooltip:AddLine("<" .. dr.guild .. ">", 0.58, 0.64, 0.72)
+                end
+                GameTooltip:AddDoubleLine("Killer:", lvlStr .. " " .. tostring(dr.classLabel or "?"), 0.75, 0.82, 0.90, 1, 1, 1)
+                GameTooltip:AddDoubleLine("Location:", locStr, 0.75, 0.82, 0.90, 0.89, 0.92, 0.96)
+                GameTooltip:AddDoubleLine("When:", formatAgo(dr.t), 0.75, 0.82, 0.90, 0.72, 0.80, 0.88)
+                GameTooltip:Show()
+            end)
+            r:SetScript("OnLeave", function() GameTooltip:Hide() end)
         elseif bookTab == "BGLOG" and it.rec then
             r._win:Hide()
             r._loss:Hide()
@@ -2358,6 +3041,10 @@ refreshBookFrame = function()
             r._bot:SetText(string.format("%s%s · %s", extra, mr.char or "Player", formatAgo(mr.updatedAt or mr.t)))
             r._act:Show()
             r._act._label:SetText((mr.result == "WIN") and "->Loss" or "->Win")
+            attachTooltip(r._act, {
+                title = (mr.result == "WIN") and "Change Result to LOSS" or "Change Result to WIN",
+                lines = { "Manually fix a match's Win/Loss tag if you left early or missed the final scoreboard." },
+            })
             r._act:SetScript("OnClick", function()
                 local bg = VG.db and VG.db.pvpRecord and VG.db.pvpRecord.bg
                 if not bg then return end
@@ -2374,6 +3061,10 @@ refreshBookFrame = function()
                 refreshBookFrame()
             end)
             r._del:Show()
+            attachTooltip(r._del, {
+                title = "Delete Match Entry",
+                lines = { "Removes this Battleground match and recalculates your career BG totals." },
+            })
             r._del:SetScript("OnClick", function()
                 local bg = VG.db and VG.db.pvpRecord and VG.db.pvpRecord.bg
                 if bg and bg.matchLog then
@@ -2400,8 +3091,8 @@ refreshBookFrame = function()
             r:SetScript("OnEnter", function(self)
                 GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
                 GameTooltip:AddLine(tostring(mr.bgName or "Battleground") .. " (" .. tostring(mr.result or "LIVE") .. ")", 0.22, 0.74, 0.97)
-                GameTooltip:AddDoubleLine("Killing Blows:", tostring(kb), 0.75, 0.82, 0.90, 0.20, 0.83, 0.60)
-                GameTooltip:AddDoubleLine("Honorable Kills:", tostring(hk), 0.75, 0.82, 0.90, 0.22, 0.74, 0.97)
+                GameTooltip:AddDoubleLine("Killing Blows (KB):", tostring(kb), 0.75, 0.82, 0.90, 0.20, 0.83, 0.60)
+                GameTooltip:AddDoubleLine("Honorable Kills (HK):", tostring(hk), 0.75, 0.82, 0.90, 0.22, 0.74, 0.97)
                 GameTooltip:AddDoubleLine("Deaths:", tostring(dd), 0.75, 0.82, 0.90, 0.96, 0.36, 0.36)
                 GameTooltip:AddDoubleLine("Match K/D:", formatKD(kb, dd), 0.75, 0.82, 0.90, 1, 0.84, 0)
                 if mr.dmg and mr.dmg > 0 then
@@ -2410,6 +3101,8 @@ refreshBookFrame = function()
                 if mr.heal and mr.heal > 0 then
                     GameTooltip:AddDoubleLine("Healing Done:", formatHP(mr.heal), 0.75, 0.82, 0.90, 0.20, 0.83, 0.60)
                 end
+                GameTooltip:AddLine(" ")
+                GameTooltip:AddLine("KB = final killing blows · HK = all team kills you participated in.", 0.55, 0.65, 0.75, true)
                 GameTooltip:Show()
             end)
             r:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -2432,6 +3125,10 @@ refreshBookFrame = function()
             r._bot:SetText(string.format("%s%s · %s", locStr, noteStr, formatAgo(kr.t)))
             r._act:Show()
             r._act._label:SetText(isRival and "Clear" or "Rival")
+            attachTooltip(r._act, {
+                title = isRival and "Clear Rival Tag" or "Add to Rivals",
+                lines = { isRival and "Removes this player from your Grudge Book." or "Flags this enemy as a Kill-on-Sight Rival on your Radar HUD." },
+            })
             r._act:SetScript("OnClick", function()
                 if isRival then
                     setPlayerGrudge(kr.victim, nil)
@@ -2442,6 +3139,10 @@ refreshBookFrame = function()
                 refreshBookFrame()
             end)
             r._del:Show()
+            attachTooltip(r._del, {
+                title = "Delete Kill Entry",
+                lines = { "Removes this kill from your World PvP kill list." },
+            })
             r._del:SetScript("OnClick", function()
                 table.remove(VG.db.kills, it.killIdx)
                 refreshBookFrame()
@@ -2453,7 +3154,7 @@ refreshBookFrame = function()
                     GameTooltip:AddLine("<" .. kr.guild .. ">", 0.58, 0.64, 0.72)
                 end
                 GameTooltip:AddDoubleLine("Target:", lvlStr .. " " .. tostring(kr.classLabel or "?"), 0.75, 0.82, 0.90, 1, 1, 1)
-                GameTooltip:AddDoubleLine("Relative Level:", relStr .. " (you were L" .. tostring(kr.myLevel or "?") .. ")", 0.75, 0.82, 0.90, 1, 0.84, 0)
+                GameTooltip:AddDoubleLine("Level Diff [" .. relStr .. "]:", "Enemy vs your L" .. tostring(kr.myLevel or "?") .. " (+ = punch-up, =0 = even)", 0.75, 0.82, 0.90, 1, 0.84, 0)
                 GameTooltip:AddDoubleLine("Location:", locStr, 0.75, 0.82, 0.90, 0.89, 0.92, 0.96)
                 if kr.char and kr.char ~= "" then
                     GameTooltip:AddDoubleLine("Slain By:", kr.char, 0.75, 0.82, 0.90, 0.22, 0.74, 0.97)
@@ -2473,11 +3174,12 @@ refreshBookFrame = function()
             r._act:Hide()
             local tr = it.rec
             local rate = tr.ratePerHr or 0
-            local rHex = (rate >= 4) and "|cfff87171" or ((rate >= 1) and "|cfff59e0b" or "|cff34d399")
+            local rHex = tr.lowSample and "|cff94a3b8" or ((rate >= 4) and "|cfff87171" or ((rate >= 1) and "|cfff59e0b" or "|cff34d399"))
             local curTag = (tr.zone == curZoneNow) and " |cff38bdf8[HERE]|r" or ""
+            local lowTag = tr.lowSample and " |cff64748b[low sample]|r" or ""
             local durStr = (tr.totalMins >= 60) and string.format("%.1fh", tr.totalMins / 60) or string.format("%dm", tr.totalMins)
-            r._top:SetText(string.format("%s%.1f/hr|r  %s%s  |cff94a3b8(%d seen · %s)|r",
-                rHex, rate, tr.zone, curTag, tr.totalEnemies or 0, durStr))
+            r._top:SetText(string.format("%s%.1f/hr|r  %s%s  |cff94a3b8(%d seen · %s)|r%s",
+                rHex, rate, tr.zone, curTag, tr.totalEnemies or 0, durStr, lowTag))
 
             local function fmtBlock(lbl, b)
                 if not b or (b.m or 0) <= 0 then
@@ -2492,6 +3194,10 @@ refreshBookFrame = function()
                 fmtBlock("Night", b.Night), fmtBlock("Morn", b.Morn), fmtBlock("Aftn", b.Aftn), fmtBlock("Prime", b.Prime)))
 
             r._del:Show()
+            attachTooltip(r._del, {
+                title = "Clear Zone Traffic",
+                lines = { "Resets saved enemy traffic history for " .. tostring(tr.zone) .. "." },
+            })
             r._del:SetScript("OnClick", function()
                 if VG.db and VG.db.traffic then VG.db.traffic[tr.zone] = nil end
                 sessionTraffic[tr.zone] = nil
@@ -2502,6 +3208,9 @@ refreshBookFrame = function()
                 GameTooltip:AddLine(tr.zone .. " — Enemy Traffic", 0.22, 0.74, 0.97)
                 GameTooltip:AddDoubleLine("Overall Rate:", string.format("%.1f enemies/hr (%d in %s)", rate, tr.totalEnemies or 0, durStr),
                     0.75, 0.82, 0.90, 1, 1, 1)
+                if tr.lowSample then
+                    GameTooltip:AddLine("Low Sample (<10m logged): sorted below confident zones so brief fly-throughs don't skew rankings.", 0.96, 0.62, 0.04, true)
+                end
                 if tr.peakHr ~= nil then
                     GameTooltip:AddDoubleLine("Busiest Hour:", string.format("%02d:00 (%.1f/hr)", tr.peakHr, tr.peakRate or 0),
                         0.75, 0.82, 0.90, 0.96, 0.36, 0.36)
@@ -2511,6 +3220,7 @@ refreshBookFrame = function()
                         0.75, 0.82, 0.90, 0.20, 0.83, 0.60)
                 end
                 GameTooltip:AddLine(" ")
+                GameTooltip:AddLine("Time Blocks: Night 00-06 · Morn 06-12 · Aftn 12-18 · Prime 18-24", 0.58, 0.64, 0.72)
                 GameTooltip:AddLine("Observed Hours (Local Clock):", 0.58, 0.64, 0.72)
                 for hr = 0, 23 do
                     local hb = tr.hours[hr]
@@ -2527,7 +3237,66 @@ refreshBookFrame = function()
                     end
                 end
                 GameTooltip:AddLine(" ")
-                GameTooltip:AddLine("Saved automatically on logout or /reload (15m dedupe/enemy).", 0.50, 0.58, 0.68, true)
+                GameTooltip:AddLine("Each enemy is counted once per 15 min so AFK players don't inflate numbers.", 0.50, 0.58, 0.68, true)
+                GameTooltip:Show()
+            end)
+            r:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        elseif bookTab == "MATCHUPS" and it.matchup then
+            r._win:Hide()
+            r._loss:Hide()
+            r._del:Hide()
+            local m = it.matchup
+            local tHex = TIER_HEX[m.tier] or "|cfff59e0b"
+            local customTag = m.overridden and ("  |cff38bdf8*custom (default " .. tostring(m.defaultTier) .. ")|r") or ""
+            local wlStr = ((it.wins or 0) > 0 or (it.losses or 0) > 0)
+                and string.format("  |cff34d399%dW|r-|cfff87171%dL|r", it.wins or 0, it.losses or 0)
+                or "  |cff64748b0W-0L|r"
+            local cntTag = m.counter and "  |cfff87171[BG Counter]|r" or ""
+            r._top:SetText(string.format("%s[%s]|r  %s%s|r%s%s%s",
+                tHex, m.tier, m.hex or "|cffffffff", m.label, wlStr, cntTag, customTag))
+            r._bot:SetText(tostring(m.note or "") .. "  |cff64748b· Click tier button to customize for your spec|r")
+            r._act:Show()
+            r._act._label:SetText(m.tier)
+            attachTooltip(r._act, {
+                title = "Cycle Matchup Tier (" .. tostring(m.tier) .. " -> " .. tostring(NEXT_TIER[m.tier] or "SLOG") .. ")",
+                lines = {
+                    "MEAN = Tough counter (high danger on Radar HUD).",
+                    "SLOG = Even or attrition fight (comes down to cooldowns/opener).",
+                    "GOOD = Favorable matchup (you hold the edge).",
+                    "Saved per-character so each spec can tune its own ratings.",
+                },
+            })
+            r._act:SetScript("OnClick", function()
+                local nextT = NEXT_TIER[m.tier] or "SLOG"
+                local ov = getCharMatchupOverrides(true)
+                if ov then
+                    if nextT == m.defaultTier then
+                        ov[it.classToken] = nil
+                    else
+                        ov[it.classToken] = nextT
+                    end
+                end
+                applyMatchupChangeToLiveHUD()
+                refreshBookFrame()
+            end)
+            r:SetScript("OnEnter", function(self)
+                local myMeta = CLASS_META[getPlayerClassToken()]
+                local tierDesc = (m.tier == "MEAN") and "Dangerous counter — save defensive cooldowns."
+                    or ((m.tier == "GOOD") and "Favorable matchup — you hold the advantage."
+                    or "Even/attrition fight — comes down to mana, cooldowns & opener.")
+                GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                GameTooltip:AddLine((myMeta and myMeta.label or "You") .. " vs. " .. m.label, 0.22, 0.74, 0.97)
+                GameTooltip:AddDoubleLine("Active Tier:", m.tier .. (m.overridden and (" (default: " .. m.defaultTier .. ")") or " (default)"),
+                    0.75, 0.82, 0.90, 1, 1, 1)
+                GameTooltip:AddLine(tierDesc, 0.82, 0.88, 0.94, true)
+                GameTooltip:AddDoubleLine("Watch Out For:", m.note or "", 0.75, 0.82, 0.90, 0.96, 0.84, 0.30)
+                GameTooltip:AddDoubleLine("Your World PvP W-L:", string.format("%dW - %dL", it.wins or 0, it.losses or 0),
+                    0.75, 0.82, 0.90, 0.20, 0.83, 0.60)
+                if m.counter then
+                    GameTooltip:AddLine("[BG Counter] Highlighted as a priority threat on your Battleground Forecast HUD.", 0.96, 0.36, 0.36, true)
+                end
+                GameTooltip:AddLine(" ")
+                GameTooltip:AddLine("Click the tier button to cycle MEAN -> SLOG -> GOOD for this character.", 0.55, 0.65, 0.75, true)
                 GameTooltip:Show()
             end)
             r:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -2542,6 +3311,10 @@ refreshBookFrame = function()
             r._bot:SetText(string.format("Seen %dx · %s%s · %s", it.count, it.zone, pz, formatAgo(it.ts)))
             r._act:Show()
             r._act._label:SetText(isRival and "Clear" or "Rival")
+            attachTooltip(r._act, {
+                title = isRival and "Clear Rival Tag" or "Mark as Rival",
+                lines = { isRival and "Removes this player from your Grudge Book." or "Flags this enemy as a Kill-on-Sight Rival on your Radar HUD." },
+            })
             r._act:SetScript("OnClick", function()
                 if isRival then
                     setPlayerGrudge(it.name, nil)
@@ -2552,10 +3325,29 @@ refreshBookFrame = function()
                 refreshBookFrame()
             end)
             r._del:Show()
+            attachTooltip(r._del, {
+                title = "Forget Sighting",
+                lines = { "Removes this enemy from your recently spotted list." },
+            })
             r._del:SetScript("OnClick", function()
                 VG.db.seen[it.key] = nil
                 refreshBookFrame()
             end)
+            r:SetScript("OnEnter", function(self)
+                GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                GameTooltip:AddLine(tostring(it.name), 0.22, 0.74, 0.97)
+                if it.guild and it.guild ~= "" then
+                    GameTooltip:AddLine("<" .. it.guild .. ">", 0.58, 0.64, 0.72)
+                end
+                GameTooltip:AddDoubleLine("Identity:", lvl .. tostring(it.classLabel or "?"), 0.75, 0.82, 0.90, 1, 1, 1)
+                GameTooltip:AddDoubleLine("Last Seen:", tostring(it.zone or "?") .. " (" .. formatAgo(it.ts) .. ")", 0.75, 0.82, 0.90, 0.89, 0.92, 0.96)
+                if it.prevZone then
+                    GameTooltip:AddDoubleLine("Previously Seen In:", tostring(it.prevZone), 0.75, 0.82, 0.90, 0.96, 0.84, 0.30)
+                end
+                GameTooltip:AddDoubleLine("Total Sightings:", tostring(it.count or 1) .. "x", 0.75, 0.82, 0.90, 0.20, 0.83, 0.60)
+                GameTooltip:Show()
+            end)
+            r:SetScript("OnLeave", function() GameTooltip:Hide() end)
         end
         r:Show()
     end
@@ -2623,10 +3415,12 @@ elseif GameTooltip and GameTooltip.HookScript then
 end
 
 -- =========================================================================
--- 4. BATTLEGROUND ENEMY COMPOSITION FORECAST (Shockadin Matchup Analyzer)
+-- 4. BATTLEGROUND ENEMY COMPOSITION FORECAST (Universal Class Matchup Analyzer)
 -- =========================================================================
 local bgFrame = nil
 local lastBGData = nil
+local cachedBGEnemies = nil
+local cachedBGMatchID = nil
 
 local function buildBGFrame()
     if bgFrame then return bgFrame end
@@ -2722,8 +3516,10 @@ local function buildBGFrame()
         local d = lastBGData
         if not d or d.total == 0 then return end
         GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-        GameTooltip:AddLine("Vigilance — Enemy BG Roster (" .. d.total .. ")", 0.22, 0.74, 0.97)
-        GameTooltip:AddDoubleLine("Mana Drainers (Hunt/Lock/Pri):", tostring(d.drainers), 0.85, 0.90, 0.95, 0.96, 0.36, 0.36)
+        local prof = getBGProfile()
+        local myMeta = CLASS_META[getPlayerClassToken()]
+        GameTooltip:AddLine("Vigilance — Enemy BG Roster (" .. d.total .. ") · vs. " .. (myMeta and myMeta.label or "You"), 0.22, 0.74, 0.97)
+        GameTooltip:AddDoubleLine((prof.counterFull or "Key Counters") .. ":", tostring(d.drainers), 0.85, 0.90, 0.95, 0.96, 0.36, 0.36)
         local function addGroup(title, list, r, g, b)
             if #list == 0 then return end
             GameTooltip:AddLine(" ")
@@ -2737,9 +3533,9 @@ local function buildBGFrame()
                 GameTooltip:AddLine("  ...and " .. (#list - 10) .. " more", 0.58, 0.64, 0.72)
             end
         end
-        addGroup("MEAN (Kite / Drain / Dispel)", d.byTier.MEAN, 0.96, 0.36, 0.36)
+        addGroup("MEAN (Tough Matchup)", d.byTier.MEAN, 0.96, 0.36, 0.36)
         addGroup("SLOG (Even / Attrition)", d.byTier.SLOG, 0.96, 0.62, 0.04)
-        addGroup("GOOD (Favorable Brawl)", d.byTier.GOOD, 0.20, 0.83, 0.60)
+        addGroup("GOOD (Favorable Matchup)", d.byTier.GOOD, 0.20, 0.83, 0.60)
         GameTooltip:AddLine(" ")
         GameTooltip:AddLine("Shift-Drag to reposition.", 0.50, 0.58, 0.68)
         GameTooltip:Show()
@@ -2927,9 +3723,10 @@ local function ensureActiveBGMatch()
     if not isInBattleground() or not VG.db or not VG.db.pvpRecord or not VG.db.pvpRecord.bg then
         return nil
     end
+    local bgName = getBattlegroundName()
+    if not bgName then return nil end
     local bg = VG.db.pvpRecord.bg
     local log = bg.matchLog
-    local bgName = getCurrentZone()
     local now = time()
 
     if activeBGMatch and activeBGMatch.bgName == bgName then
@@ -3104,26 +3901,27 @@ local function summarizeAndRenderBG(enemies, isPreview)
         return
     end
 
+    local prof = getBGProfile()
     local meanPct = (nMean / total) * 100
     local goodPct = (nGood / total) * 100
     local vCol, vTxt
     if meanPct >= 50 then
         vCol = COLORS.crimson
-        vTxt = "KITE / DRAIN HELL — Hug Pillars & Support"
+        vTxt = prof.hardVerdict or "TOUGH LOBBY — Hug Pillars & Peel"
     elseif goodPct >= 45 and nGood > nMean then
         vCol = COLORS.emerald
-        vTxt = "BRAWL LOBBY — Push Mid & Holy Shock!"
+        vTxt = prof.goodVerdict or "FAVORABLE LOBBY — Push Tempo!"
     else
         vCol = COLORS.amber
-        vTxt = "MIXED SKIRMISH — Pick Your Targets"
+        vTxt = prof.mixedVerdict or "MIXED SKIRMISH — Pick Your Targets"
     end
 
     styleBox(f, COLORS.bg, vCol)
     f._verdict:SetTextColor(vCol[1], vCol[2], vCol[3], 1)
     f._verdict:SetText(vTxt)
     local rStr = (rivalCount > 0) and string.format(" · |cffffd700%d Rival|r", rivalCount) or ""
-    f._counts:SetText(string.format("|cfff87171%d Mean|r · |cfff59e0b%d Slog|r · |cff34d399%d Good|r |cff94a3b8(%d Drain)|r%s",
-        nMean, nSlog, nGood, drainers, rStr))
+    f._counts:SetText(string.format("|cfff87171%d Mean|r · |cfff59e0b%d Slog|r · |cff34d399%d Good|r |cff94a3b8(%d %s)|r%s",
+        nMean, nSlog, nGood, drainers, prof.counterShort or "Counter", rStr))
 
     local function fmtTierClasses(list)
         local tally = {}
@@ -3152,11 +3950,38 @@ end
 
 function VG.RefreshBGForecast()
     if not isInBattleground() then
-        if bgFrame and (not previewActive) then bgFrame:Hide() end
+        if not previewActive then
+            cachedBGEnemies = nil
+            cachedBGMatchID = nil
+            if bgFrame then bgFrame:Hide() end
+        end
         return
     end
     syncBattlegroundRecord()
     local enemies = readEnemyBGRoster()
+    local curMatchID = (activeBGMatch and activeBGMatch.id) or getCurrentZone()
+    if #enemies > 0 then
+        cachedBGEnemies = enemies
+        cachedBGMatchID = curMatchID
+    elseif cachedBGEnemies and #cachedBGEnemies > 0 and cachedBGMatchID == curMatchID then
+        -- Scoreboard faction filter is likely set to our own team (e.g. Alliance tab on Shift+Space):
+        -- preserve cached enemy roster for this match and re-evaluate live matchup tiers.
+        local refreshed = {}
+        for _, e in ipairs(cachedBGEnemies) do
+            local m = getMatchup(e.classFile or e.classLabel)
+            table.insert(refreshed, {
+                name = e.name,
+                classFile = e.classFile,
+                classLabel = e.classLabel or m.label,
+                short = m.short,
+                tier = m.tier,
+                note = m.note,
+                drainer = m.drainer,
+            })
+        end
+        cachedBGEnemies = refreshed
+        enemies = refreshed
+    end
     summarizeAndRenderBG(enemies, false)
 end
 
@@ -3268,41 +4093,52 @@ end
 function VG.ShowPreview()
     previewActive = true
     local myLvl = safeCall(UnitLevel, "player") or 35
+    local mHunt = getMatchup("HUNTER")
+    local mLock = getMatchup("WARLOCK")
+    local mRog  = getMatchup("ROGUE")
     threats = {
         ["kragthar bloodfang"] = {
             name = "Kragthar Bloodfang", guild = "Ironclad", level = myLvl + 2, isSkull = false,
-            classFile = "HUNTER", classLabel = "Hunter", tier = "MEAN",
-            note = "Mana Drain / Kite", standing = "RIVAL", grudgeNote = "Arathi kiter — drains mana!",
+            classFile = "HUNTER", classLabel = mHunt.label, tier = mHunt.tier,
+            note = mHunt.note, standing = "RIVAL", grudgeNote = "Arathi skirmish rival",
             targetingYou = true, maxHP = 2100, baseHP = 1490, hpPctAbove = 41, isTwink = true,
             seenCount = 3, prevZone = "Arathi Highlands", prevLevel = myLvl - 1, seenAt = time(),
         },
         ["dreadlock shadow"] = {
             name = "Dreadlock Shadow", guild = "Blackhand", level = nil, isSkull = true, isRun = true,
-            classFile = "WARLOCK", classLabel = "Warlock", matchupTier = "MEAN", tier = "RUN",
-            note = "Drain / Fear", seenCount = 2, prevZone = "Duskwood", seenAt = time(),
+            classFile = "WARLOCK", classLabel = mLock.label, matchupTier = mLock.tier, tier = "RUN",
+            note = mLock.note, seenCount = 2, prevZone = "Duskwood", seenAt = time(),
         },
         ["stabbinz quick"] = {
             name = "Stabbinz Quick", guild = "", level = myLvl, isSkull = false,
-            classFile = "ROGUE", classLabel = "Rogue", tier = "GOOD",
-            note = "Plate / Bubble Food", seenCount = 1, seenAt = time(),
+            classFile = "ROGUE", classLabel = mRog.label, tier = mRog.tier,
+            note = mRog.note, seenCount = 1, seenAt = time(),
         },
     }
     renderThreats()
 
-    local sampleBG = {
-        { name = "Kragthar Bloodfang", classLabel = "Hunter",  short = "Hunt", tier = "MEAN", note = "Mana Drain / Kite", drainer = true  },
-        { name = "Bowz Windrunner",    classLabel = "Hunter",  short = "Hunt", tier = "MEAN", note = "Mana Drain / Kite", drainer = true  },
-        { name = "Zulhex Dark",        classLabel = "Warlock", short = "Lock", tier = "MEAN", note = "Drain / Fear",      drainer = true  },
-        { name = "Frostbite Cold",     classLabel = "Mage",    short = "Mage", tier = "MEAN", note = "Kite / Nova",       drainer = false },
-        { name = "Shadowm Void",       classLabel = "Priest",  short = "Pri",  tier = "MEAN", note = "Mana Burn / Dispel",drainer = true  },
-        { name = "Moonglow Wild",      classLabel = "Druid",   short = "Dru",  tier = "SLOG", note = "Root / Shift Slog", drainer = false },
-        { name = "Totemz Storm",       classLabel = "Shaman",  short = "Sham", tier = "SLOG", note = "Purge / Totem Slog",drainer = false },
-        { name = "Grommash Axe",       classLabel = "Warrior", short = "War",  tier = "GOOD", note = "Holy Shock Brawl",  drainer = false },
-        { name = "Stabbinz Quick",     classLabel = "Rogue",   short = "Rog",  tier = "GOOD", note = "Plate / Bubble Food",drainer = false },
-        { name = "Slicem Night",       classLabel = "Rogue",   short = "Rog",  tier = "GOOD", note = "Plate / Bubble Food",drainer = false },
+    local sampleSpecs = {
+        { "Kragthar Bloodfang", "HUNTER"  },
+        { "Bowz Windrunner",    "HUNTER"  },
+        { "Zulhex Dark",        "WARLOCK" },
+        { "Frostbite Cold",     "MAGE"    },
+        { "Shadowm Void",       "PRIEST"  },
+        { "Moonglow Wild",      "DRUID"   },
+        { "Totemz Storm",       "SHAMAN"  },
+        { "Grommash Axe",       "WARRIOR" },
+        { "Stabbinz Quick",     "ROGUE"   },
+        { "Slicem Night",       "ROGUE"   },
     }
+    local sampleBG = {}
+    for _, sp in ipairs(sampleSpecs) do
+        local m = getMatchup(sp[2])
+        table.insert(sampleBG, {
+            name = sp[1], classLabel = m.label, short = m.short,
+            tier = m.tier, note = m.note, drainer = m.counter,
+        })
+    end
     summarizeAndRenderBG(sampleBG, true)
-    print("|cff38bdf8[Vigilance]|r Preview shown — Shift-Drag panels or click × to dismiss. /vig book opens your Grudge Book.")
+    print("|cff38bdf8[Vigilance]|r Preview shown for " .. (CLASS_META[getPlayerClassToken()].label or "Your Class") .. " — Shift-Drag panels or click × to dismiss. /vig book opens your Grudge Book.")
 end
 
 local function resolveCommandTarget()
@@ -3404,6 +4240,9 @@ evFrame:SetScript("OnEvent", function(_, event, arg1)
         else
             activeBGMatch = nil
             chatBGWinner = nil
+            cachedBGEnemies = nil
+            cachedBGMatchID = nil
+            lastBGData = nil
             if bgFrame then bgFrame:Hide() end
             C_Timer.After(1.0, sweepVisibleNameplates)
         end
@@ -3554,7 +4393,7 @@ SlashCmdList["VIGILANCE"] = function(msg)
                 tostring(activeBGMatch.bgName), tostring(activeBGMatch.result),
                 activeBGMatch.kb or 0, activeBGMatch.hk or 0, activeBGMatch.deaths or 0, activeBGMatch.eventDeaths or 0))
         end
-    elseif cmd == "book" or cmd == "grudge" or cmd == "grudges" or cmd == "rivals" or cmd == "history" or cmd == "kills" or cmd == "killlog" or cmd == "bglog" or cmd == "traffic" or cmd == "heat" then
+    elseif cmd == "book" or cmd == "grudge" or cmd == "grudges" or cmd == "rivals" or cmd == "history" or cmd == "kills" or cmd == "killlog" or cmd == "bglog" or cmd == "traffic" or cmd == "heat" or cmd == "matchups" or cmd == "matchup" then
         if cmd == "history" then
             bookTab = "HISTORY"
         elseif cmd == "kills" or cmd == "killlog" then
@@ -3563,6 +4402,8 @@ SlashCmdList["VIGILANCE"] = function(msg)
             bookTab = "BGLOG"
         elseif cmd == "traffic" or cmd == "heat" then
             bookTab = "TRAFFIC"
+        elseif cmd == "matchups" or cmd == "matchup" then
+            bookTab = "MATCHUPS"
         else
             bookTab = "GRUDGES"
         end
@@ -3684,8 +4525,10 @@ SlashCmdList["VIGILANCE"] = function(msg)
         if RequestBattlefieldScoreData then pcall(RequestBattlefieldScoreData) end
         VG.RefreshBGForecast()
     else
-        print("|cff38bdf8[Vigilance]|r v" .. VG.VERSION .. " — RP-PvP Shockadin Radar, PvP K/D Log & BG Forecast:")
-        print("  /vig book — open Grudge Book, World/BG K/D, Kill Log & Traffic")
+        local myMeta = CLASS_META[getPlayerClassToken()]
+        print("|cff38bdf8[Vigilance]|r v" .. VG.VERSION .. " — Universal World PvP Radar (" .. (myMeta and myMeta.label or "Auto-Class") .. "), PvP K/D Log & BG Forecast:")
+        print("  /vig book — open Grudge Book, Matchups, World/BG K/D & Traffic")
+        print("  /vig matchups — view & customize all 9 class matchups (+ your W-L vs each)")
         print("  /vig kd — print separated World PvP vs. Battleground K/D")
         print("  /vig kills — open World PvP Kills & Deaths directly")
         print("  /vig bglog — open Battleground Match Log directly")

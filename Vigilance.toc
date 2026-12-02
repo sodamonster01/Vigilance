@@ -1,8 +1,8 @@
 ## Interface: 16001
 ## Title: Vigilance
-## Notes: RP-PvP Shockadin threat radar ([RUN] +6/skull, Twink Alert, Grudge Book rivals/truces + W-L score, World PvP Kill Log, Zone Enemy Traffic heatmap, World Map Death & PvP Pin/Bubble Overlay, Last Aggressor death prompt, Targeting-You warning, encounter memory) and Battleground matchup forecast for WoW: Forever.
+## Notes: Universal 9-class World PvP threat radar (auto-detected matchups + per-spec overrides, [RUN] +6/skull, Twink Alert, Grudge Book rivals/truces + W-L score, separated World/BG PvP K/D, Zone Enemy Traffic, World Map Death & PvP Heatmap) and class-aware BG Matchup Forecast for WoW: Forever.
 ## Author: Vaehl & Vane (Gemini)
-## Version: 0.7.1
+## Version: 0.8.0
 ## SavedVariables: VigilanceDB
 ## X-Curse-Project-ID: 1845243
 
