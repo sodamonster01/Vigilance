@@ -1,6 +1,6 @@
 local ADDON_NAME, VG = ...
 
-VG.VERSION = "0.8.0"
+VG.VERSION = "0.9.0"
 
 -- =========================================================================
 -- UNIVERSAL 9x9 CLASSIC VANILLA CLASS MATCHUP ENGINE (Auto-Detected)
@@ -1426,6 +1426,227 @@ local function setGuildGrudge(guild, tag, note)
 end
 
 -- =========================================================================
+-- ENEMY GUILD VENDETTA ROLLUP + ZONE/BG ENTRY BRIEFINGS + BG HEALER WATCH
+-- =========================================================================
+local HEALER_CLASSES = { PRIEST = true, PALADIN = true, DRUID = true, SHAMAN = true }
+local bgActiveHealers = {}   -- [normName] = { name, classToken, classLabel, heal, dmg }
+local lastBriefZone = nil
+local lastBriefAt = 0
+local lastBriefBGMatchID = nil
+
+local function buildGuildRollup()
+    if not VG.db then return {} end
+    local byG = {}
+    local function ensureG(guildName)
+        if type(guildName) ~= "string" then return nil end
+        local clean = guildName:match("^%s*(.-)%s*$")
+        if not clean or clean == "" then return nil end
+        local gk = normKey(clean)
+        if gk == "" then return nil end
+        local rec = byG[gk]
+        if not rec then
+            rec = {
+                key = gk,
+                guild = clean,
+                wins = 0,
+                losses = 0,
+                sightings = 0,
+                members = {},
+                memberList = {},
+                zones = {},
+                zoneList = {},
+                rivalMembers = 0,
+                lastTs = 0,
+                tag = nil,
+                note = "",
+            }
+            byG[gk] = rec
+        end
+        return rec
+    end
+
+    local function touchMember(rec, pName, zone, ts)
+        if pName and pName ~= "" then
+            local pk = normKey(pName)
+            if pk ~= "" and not rec.members[pk] then
+                rec.members[pk] = pName
+                table.insert(rec.memberList, pName)
+            end
+        end
+        if zone and zone ~= "" and zone ~= "Azeroth" then
+            if not rec.zones[zone] then
+                rec.zones[zone] = 0
+                table.insert(rec.zoneList, zone)
+            end
+            rec.zones[zone] = rec.zones[zone] + 1
+        end
+        if (ts or 0) > (rec.lastTs or 0) then rec.lastTs = ts or 0 end
+    end
+
+    for _, krec in ipairs(VG.db.kills or {}) do
+        if type(krec) == "table" and krec.guild and krec.guild ~= "" then
+            local g = ensureG(krec.guild)
+            if g then
+                g.wins = g.wins + 1
+                touchMember(g, krec.victim, krec.zone, krec.t)
+            end
+        end
+    end
+
+    local dlog = VG.db.pvpRecord and VG.db.pvpRecord.world and VG.db.pvpRecord.world.deathLog or {}
+    for _, drec in ipairs(dlog) do
+        if type(drec) == "table" and drec.guild and drec.guild ~= "" then
+            local g = ensureG(drec.guild)
+            if g then
+                g.losses = g.losses + 1
+                touchMember(g, drec.killer, drec.zone, drec.t)
+            end
+        end
+    end
+
+    for _, s in pairs(VG.db.seen or {}) do
+        if type(s) == "table" and s.guild and s.guild ~= "" then
+            local g = ensureG(s.guild)
+            if g then
+                g.sightings = g.sightings + (tonumber(s.count) or 1)
+                touchMember(g, s.name, s.zone, s.lastSeen)
+            end
+        end
+    end
+
+    for _, gr in pairs(VG.db.grudges or {}) do
+        if type(gr) == "table" and gr.guild and gr.guild ~= "" then
+            local g = ensureG(gr.guild)
+            if g then
+                if gr.tag == "RIVAL" then g.rivalMembers = g.rivalMembers + 1 end
+                touchMember(g, gr.name, nil, gr.addedAt)
+            end
+        end
+    end
+
+    for gk, gg in pairs(VG.db.guildGrudges or {}) do
+        if type(gg) == "table" then
+            local g = ensureG(gg.guild or gk)
+            if g then
+                g.tag = gg.tag or "RIVAL"
+                g.note = gg.note or ""
+                if (gg.addedAt or 0) > (g.lastTs or 0) then g.lastTs = gg.addedAt or 0 end
+            end
+        end
+    end
+
+    local out = {}
+    for _, g in pairs(byG) do
+        table.sort(g.zoneList, function(a, b) return (g.zones[a] or 0) > (g.zones[b] or 0) end)
+        g.memberCount = #g.memberList
+        g.heatScore = (g.losses * 10) + (g.rivalMembers * 6) + (g.wins * 4) + (g.memberCount * 2) + math.min(10, g.sightings)
+        table.insert(out, g)
+    end
+    table.sort(out, function(a, b)
+        local ra = (a.tag == "RIVAL") and 1 or 0
+        local rb = (b.tag == "RIVAL") and 1 or 0
+        if ra ~= rb then return ra > rb end
+        if a.heatScore ~= b.heatScore then return a.heatScore > b.heatScore end
+        if a.memberCount ~= b.memberCount then return a.memberCount > b.memberCount end
+        return a.guild:lower() < b.guild:lower()
+    end)
+    return out
+end
+
+local function announceZoneBriefing()
+    if not VG.db or not VG.db.enabled then return end
+    if isInAnyInstance() then return end
+    local zone = getCurrentZone()
+    if not zone or zone == "" or NON_BG_CITIES[normKey(zone)] then return end
+    local now = time()
+    if lastBriefZone == zone and (now - lastBriefAt) < 600 then return end
+
+    local zLow = normKey(zone)
+    local rate, mins = nil, 0
+    if getCombinedTrafficZones then
+        for _, tr in ipairs(getCombinedTrafficZones()) do
+            if normKey(tr.zone) == zLow then
+                rate = tr.ratePerHr
+                mins = tr.totalMins or 0
+                break
+            end
+        end
+    end
+
+    local zKills, zDeaths = 0, 0
+    for _, kr in ipairs(VG.db.kills or {}) do
+        if type(kr) == "table" and normKey(kr.zone or "") == zLow then zKills = zKills + 1 end
+    end
+    local dlog = VG.db.pvpRecord and VG.db.pvpRecord.world and VG.db.pvpRecord.world.deathLog or {}
+    for _, dr in ipairs(dlog) do
+        if type(dr) == "table" and normKey(dr.zone or "") == zLow then zDeaths = zDeaths + 1 end
+    end
+
+    local zRivals = 0
+    for _, s in pairs(VG.db.seen or {}) do
+        if type(s) == "table" and normKey(s.zone or "") == zLow then
+            if getStanding(s.name, s.guild) == "RIVAL" then
+                zRivals = zRivals + 1
+            end
+        end
+    end
+
+    if (not rate or mins < 3) and zKills == 0 and zDeaths == 0 and zRivals == 0 then
+        return
+    end
+    lastBriefZone = zone
+    lastBriefAt = now
+
+    local parts = {}
+    if rate and mins >= 3 then
+        local rHex = (mins < 10) and "|cff94a3b8" or ((rate >= 4) and "|cfff87171" or ((rate >= 1) and "|cfff59e0b" or "|cff34d399"))
+        local heatLbl = (mins < 10) and "low sample" or ((rate >= 4) and "Hot" or ((rate >= 1) and "Active" or "Quiet"))
+        table.insert(parts, string.format("%s%.1f enemies/hr|r (%s)", rHex, rate, heatLbl))
+    end
+    if zKills > 0 or zDeaths > 0 then
+        table.insert(parts, string.format("Zone record: |cff34d399%dK|r-|cfff87171%dD|r", zKills, zDeaths))
+    end
+    if zRivals > 0 then
+        table.insert(parts, string.format("|cffffd700%d Rival%s spotted here|r", zRivals, zRivals == 1 and "" or "s"))
+    end
+    print(string.format("|cff38bdf8[Vigilance]|r Entering |cffffffff%s|r — %s", zone, table.concat(parts, " · ")))
+end
+
+local function announceBGBriefing(matchRec)
+    if not VG.db or not VG.db.enabled or not matchRec or not matchRec.bgName then return end
+    if lastBriefBGMatchID == matchRec.id then return end
+    lastBriefBGMatchID = matchRec.id
+
+    local bgName = matchRec.bgName
+    local bgLow = normKey(bgName)
+    local log = VG.db.pvpRecord and VG.db.pvpRecord.bg and VG.db.pvpRecord.bg.matchLog or {}
+    local cnt, wins, losses, totKB, totHK, totD = 0, 0, 0, 0, 0, 0
+    for _, m in ipairs(log) do
+        if type(m) == "table" and m.id ~= matchRec.id and normKey(m.bgName or "") == bgLow then
+            cnt = cnt + 1
+            totKB = totKB + (m.kb or 0)
+            totHK = totHK + (m.hk or 0)
+            totD  = totD  + (m.deaths or 0)
+            if m.result == "WIN" then wins = wins + 1
+            elseif m.result == "LOSS" then losses = losses + 1 end
+        end
+    end
+
+    if cnt == 0 then
+        print(string.format("|cff38bdf8[Vigilance]|r |cfff59e0b%s|r — First tracked match! BG Forecast & Healer Watch active.", bgName))
+        return
+    end
+
+    local wlTot = wins + losses
+    local wrStr = (wlTot > 0) and string.format(" (%.0f%%)", (wins / wlTot) * 100) or ""
+    local avgKB = totKB / cnt
+    local avgHK = totHK / cnt
+    local kdStr = (totD > 0) and string.format("%.2f", totKB / totD) or string.format("%.1f", totKB)
+    print(string.format("|cff38bdf8[Vigilance]|r |cfff59e0b%s|r Career (%d match%s) — |cff34d399%dW|r-|cfff87171%dL|r%s · |cff34d399%s K/D|r · avg %.1f KB / %.1f HK",
+        bgName, cnt, cnt == 1 and "" or "es", wins, losses, wrStr, kdStr, avgKB, avgHK))
+end
+
+-- =========================================================================
 -- 1. NEARBY ENEMY THREAT BANNER (World PvP Nameplate + Mouseover/Target)
 -- =========================================================================
 local threats = {}           -- [key] = threat record
@@ -1536,6 +1757,9 @@ local function renderThreats()
             rec.standing = tag
             rec.grudgeNote = note
             rec.grudgeSrc = src
+            local hInfo = isInBattleground() and bgActiveHealers[normKey(rec.name)] or nil
+            rec.isBGHealer = (hInfo ~= nil)
+            rec.bgHealDone = hInfo and hInfo.heal or 0
             table.insert(active, rec)
         end
     end
@@ -1554,6 +1778,10 @@ local function renderThreats()
         local sa = (a.standing == "RIVAL") and 0 or ((a.standing == "TRUCE") and 3 or 1)
         local sb = (b.standing == "RIVAL") and 0 or ((b.standing == "TRUCE") and 3 or 1)
         if sa ~= sb then return sa < sb end
+        -- 2.5) Active BG Healers jump right to priority target inside Battlegrounds
+        if (a.isBGHealer and 1 or 0) ~= (b.isBGHealer and 1 or 0) then
+            return a.isBGHealer
+        end
         -- 3) Matchup threat tier (MEAN -> SLOG -> GOOD)
         local ta = TIER_ORDER[a.tier] or 2
         local tb = TIER_ORDER[b.tier] or 2
@@ -1613,10 +1841,13 @@ local function renderThreats()
             end
 
             local lvlStr = rec.isSkull and "|cffff2a2a?? SKULL|r" or ("L" .. tostring(rec.level or "?"))
+            local healTag = rec.isBGHealer and " |cff34d399[HEAL]|r" or ""
             local twinkTag = (rec.isTwink and rec.hpPctAbove)
                 and string.format(" |cffd946ef[TWINK +%.0f%%]|r", rec.hpPctAbove) or ""
             local tail
-            if rec.standing == "RIVAL" and rec.grudgeNote and rec.grudgeNote ~= "" then
+            if rec.isBGHealer and (rec.bgHealDone or 0) > 0 then
+                tail = string.format("|cff34d399Healer (%s healed)|r", formatHP(rec.bgHealDone))
+            elseif rec.standing == "RIVAL" and rec.grudgeNote and rec.grudgeNote ~= "" then
                 tail = "|cffffd700" .. rec.grudgeNote .. "|r"
             elseif rec.standing == "TRUCE" and rec.grudgeNote and rec.grudgeNote ~= "" then
                 tail = "|cff38bdf8" .. rec.grudgeNote .. "|r"
@@ -1627,13 +1858,16 @@ local function renderThreats()
                 tail = "|cff94a3b8" .. tostring(rec.note or "") .. "|r"
             end
 
-            rb._text:SetText(string.format("%s %s%s  (%s %s)  · %s",
-                badge, rec.name or "Enemy", twinkTag, lvlStr, rec.classLabel or "?", tail))
+            rb._text:SetText(string.format("%s%s %s%s  (%s %s)  · %s",
+                badge, healTag, rec.name or "Enemy", twinkTag, lvlStr, rec.classLabel or "?", tail))
             rb:SetScript("OnEnter", function(self)
                 GameTooltip:SetOwner(self, "ANCHOR_BOTTOMLEFT")
                 GameTooltip:AddLine(tostring(rec.name or "Enemy"), 0.22, 0.74, 0.97)
                 if rec.guild and rec.guild ~= "" then
                     GameTooltip:AddLine("<" .. rec.guild .. ">", 0.58, 0.64, 0.72)
+                end
+                if rec.isBGHealer then
+                    GameTooltip:AddLine("ACTIVE BG HEALER (" .. formatHP(rec.bgHealDone or 0) .. " healed) — Priority stun/interrupt!", 0.20, 0.83, 0.60, true)
                 end
                 local lTxt = rec.isSkull and "?? Skull" or ("Level " .. tostring(rec.level or "?"))
                 local tierLabel = rec.isRun and ("RUN / " .. tostring(rec.matchupTier or "MEAN")) or tostring(rec.tier)
@@ -2312,7 +2546,7 @@ local function buildBookFrame()
     local closeBtn = makeButton(hdr, "×", 20, 18, function() f:Hide() end)
     closeBtn:SetPoint("RIGHT", -5, 0)
 
-    local tabGrudges = makeButton(f, "RIVALS", 62, 20, function()
+    local tabGrudges = makeButton(f, "RIVALS", 52, 20, function()
         bookTab = "GRUDGES"
         refreshBookFrame()
     end)
@@ -2327,11 +2561,25 @@ local function buildBookFrame()
     })
     f._tabGrudges = tabGrudges
 
-    local tabKills = makeButton(f, "WORLD", 88, 20, function()
+    local tabGuilds = makeButton(f, "GUILDS", 54, 20, function()
+        bookTab = "GUILDS"
+        refreshBookFrame()
+    end)
+    tabGuilds:SetPoint("LEFT", tabGrudges, "RIGHT", 4, 0)
+    attachTooltip(tabGuilds, {
+        title = "Enemy Guild Vendetta Rollup",
+        lines = {
+            "Aggregates every enemy guild across your Kills, Deaths, and Sightings.",
+            "Ranks repeat-offender gank guilds at the top so you can spot hostile clans and 1-click Rival the whole guild!",
+        },
+    })
+    f._tabGuilds = tabGuilds
+
+    local tabKills = makeButton(f, "WORLD", 82, 20, function()
         bookTab = "KILLS"
         refreshBookFrame()
     end)
-    tabKills:SetPoint("LEFT", tabGrudges, "RIGHT", 4, 0)
+    tabKills:SetPoint("LEFT", tabGuilds, "RIGHT", 4, 0)
     attachTooltip(tabKills, {
         title = "World PvP Kills & Deaths",
         lines = {
@@ -2342,7 +2590,7 @@ local function buildBookFrame()
     })
     f._tabKills = tabKills
 
-    local tabBG = makeButton(f, "BG LOG", 70, 20, function()
+    local tabBG = makeButton(f, "BG LOG", 66, 20, function()
         bookTab = "BGLOG"
         refreshBookFrame()
     end)
@@ -2356,7 +2604,7 @@ local function buildBookFrame()
     })
     f._tabBG = tabBG
 
-    local tabTraffic = makeButton(f, "TRAFFIC", 60, 20, function()
+    local tabTraffic = makeButton(f, "TRAFFIC", 56, 20, function()
         bookTab = "TRAFFIC"
         refreshBookFrame()
     end)
@@ -2370,7 +2618,7 @@ local function buildBookFrame()
     })
     f._tabTraffic = tabTraffic
 
-    local tabMatchups = makeButton(f, "MATCHUPS", 76, 20, function()
+    local tabMatchups = makeButton(f, "MATCHUPS", 72, 20, function()
         bookTab = "MATCHUPS"
         refreshBookFrame()
     end)
@@ -2385,7 +2633,7 @@ local function buildBookFrame()
     })
     f._tabMatchups = tabMatchups
 
-    local tabHist = makeButton(f, "SEEN", 52, 20, function()
+    local tabHist = makeButton(f, "SEEN", 46, 20, function()
         bookTab = "HISTORY"
         refreshBookFrame()
     end)
@@ -2605,6 +2853,7 @@ refreshBookFrame = function()
     local bgLog = (type(bRec.matchLog) == "table") and bRec.matchLog or {}
 
     f._tabGrudges:SetActive(bookTab == "GRUDGES")
+    if f._tabGuilds then f._tabGuilds:SetActive(bookTab == "GUILDS") end
     f._tabKills:SetActive(bookTab == "KILLS")
     if f._tabBG then
         f._tabBG:SetActive(bookTab == "BGLOG")
@@ -2691,6 +2940,19 @@ refreshBookFrame = function()
             if a.tag ~= b.tag then return a.tag == "RIVAL" end
             return (a.ts or 0) > (b.ts or 0)
         end)
+    elseif bookTab == "GUILDS" then
+        local glist = buildGuildRollup()
+        for _, g in ipairs(glist) do
+            table.insert(items, {
+                kind = "GUILD_ROLLUP",
+                key = g.key,
+                name = g.guild,
+                tag = g.tag,
+                rec = g,
+                ts = g.lastTs,
+            })
+        end
+        f._helpLbl:SetText(string.format("%d enemy guild%s", #glist, #glist == 1 and "" or "s"))
     elseif bookTab == "KILLS" then
         if killSubTab == "DEATHS" then
             for idx = #deathList, 1, -1 do
@@ -2791,6 +3053,8 @@ refreshBookFrame = function()
     if #items == 0 then
         if bookTab == "GRUDGES" then
             f._empty:SetText("No Rivals or Truces yet.\nTarget an enemy and run /vig rival <note> or Right-Click them on the HUD.")
+        elseif bookTab == "GUILDS" then
+            f._empty:SetText("No enemy guilds logged yet.\nRoam contested zones — Vigilance automatically tracks guilds from sightings, kills, and deaths.")
         elseif bookTab == "KILLS" then
             if killSubTab == "DEATHS" then
                 f._empty:SetText("No World PvP deaths logged yet.\nOnly PvP deaths attributed to an enemy player are counted (never PvE).")
@@ -2882,6 +3146,18 @@ refreshBookFrame = function()
             end
         elseif bookTab == "MATCHUPS" and it.matchup then
             bc = TIER_COLOR[it.matchup.tier] or COLORS.border
+        elseif bookTab == "GUILDS" and it.rec then
+            if it.rec.tag == "RIVAL" then
+                bc = COLORS.gold
+            elseif it.rec.tag == "TRUCE" then
+                bc = COLORS.cyan
+            elseif (it.rec.losses or 0) >= 2 then
+                bc = COLORS.crimson
+            elseif (it.rec.losses or 0) >= 1 then
+                bc = COLORS.amber
+            else
+                bc = COLORS.border
+            end
         end
         styleBox(r, COLORS.panel, bc)
         attachTooltip(r._win, nil)
@@ -2972,6 +3248,77 @@ refreshBookFrame = function()
                 GameTooltip:AddLine(isRival
                     and "Rivals always alert on your Radar HUD (even if below your level filter)."
                     or "Truces appear in calm blue on your Radar HUD without playing an alarm.", 0.58, 0.66, 0.76, true)
+                GameTooltip:Show()
+            end)
+            r:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        elseif bookTab == "GUILDS" and it.rec then
+            r._win:Hide()
+            r._loss:Hide()
+            r._del:Hide()
+            local gr = it.rec
+            local gBadge = (gr.tag == "RIVAL") and "|cffffd700[RIVAL GUILD]|r "
+                or ((gr.tag == "TRUCE") and "|cff38bdf8[TRUCE]|r "
+                or ((gr.losses or 0) >= 2 and "|cfff87171[HOSTILE]|r " or ""))
+            local wlStr = ((gr.wins or 0) > 0 or (gr.losses or 0) > 0)
+                and string.format("  |cff34d399%dW|r-|cfff87171%dL|r", gr.wins or 0, gr.losses or 0)
+                or ""
+            local rivStr = (gr.rivalMembers and gr.rivalMembers > 0)
+                and string.format(" · |cffffd700%d rival%s|r", gr.rivalMembers, gr.rivalMembers == 1 and "" or "s") or ""
+            r._top:SetText(string.format("%s<%s>%s  |cff94a3b8(%d member%s · %d seen%s)|r",
+                gBadge, gr.guild, wlStr, gr.memberCount or 0, (gr.memberCount == 1) and "" or "s", gr.sightings or 0, rivStr))
+
+            local topM = {}
+            for mi = 1, math.min(3, #gr.memberList) do table.insert(topM, gr.memberList[mi]) end
+            if #gr.memberList > 3 then table.insert(topM, "+" .. (#gr.memberList - 3) .. " more") end
+            local topZ = {}
+            for zi = 1, math.min(2, #gr.zoneList) do table.insert(topZ, gr.zoneList[zi]) end
+            local mTxt = (#topM > 0) and table.concat(topM, ", ") or "No named members yet"
+            local zTxt = (#topZ > 0) and (" · " .. table.concat(topZ, ", ")) or ""
+            r._bot:SetText(mTxt .. zTxt)
+
+            r._act:Show()
+            r._act._label:SetText((gr.tag == "RIVAL") and "Clear" or "Rival")
+            attachTooltip(r._act, {
+                title = (gr.tag == "RIVAL") and "Clear Guild Rival Tag" or "Mark Entire Guild as Rival",
+                lines = {
+                    (gr.tag == "RIVAL")
+                        and "Removes the guild-wide Rival alert for <" .. tostring(gr.guild) .. ">."
+                        or "Flags EVERY member of <" .. tostring(gr.guild) .. "> as a Kill-on-Sight Rival on your Radar HUD!",
+                },
+            })
+            r._act:SetScript("OnClick", function()
+                if gr.tag == "RIVAL" then
+                    setGuildGrudge(gr.guild, nil)
+                else
+                    setGuildGrudge(gr.guild, "RIVAL", "Hostile guild rollup")
+                end
+                renderThreats()
+                refreshBookFrame()
+            end)
+            r:SetScript("OnEnter", function(self)
+                GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                GameTooltip:AddLine("<" .. tostring(gr.guild) .. "> — Guild Vendetta Dossier", gr.tag == "RIVAL" and 1.00 or 0.22, gr.tag == "RIVAL" and 0.84 or 0.74, gr.tag == "RIVAL" and 0.00 or 0.97)
+                GameTooltip:AddDoubleLine("Your World PvP Record:", string.format("%dW - %dL", gr.wins or 0, gr.losses or 0), 0.75, 0.82, 0.90, 0.20, 0.83, 0.60)
+                GameTooltip:AddDoubleLine("Known Members / Sightings:", string.format("%d players · %d sightings", gr.memberCount or 0, gr.sightings or 0), 0.75, 0.82, 0.90, 0.89, 0.92, 0.96)
+                if #gr.zoneList > 0 then
+                    local zs = {}
+                    for zi = 1, math.min(4, #gr.zoneList) do table.insert(zs, gr.zoneList[zi]) end
+                    GameTooltip:AddDoubleLine("Roams In:", table.concat(zs, ", "), 0.75, 0.82, 0.90, 0.96, 0.84, 0.30)
+                end
+                if #gr.memberList > 0 then
+                    GameTooltip:AddLine(" ")
+                    GameTooltip:AddLine("Known Members:", 0.58, 0.64, 0.72)
+                    for mi = 1, math.min(8, #gr.memberList) do
+                        local mn = gr.memberList[mi]
+                        local mk = (getStanding(mn, nil) == "RIVAL") and " |cffffd700[RIVAL]|r" or ""
+                        GameTooltip:AddLine("  " .. mn .. mk, 0.85, 0.90, 0.95)
+                    end
+                    if #gr.memberList > 8 then
+                        GameTooltip:AddLine("  ...and " .. (#gr.memberList - 8) .. " more", 0.58, 0.64, 0.72)
+                    end
+                end
+                GameTooltip:AddLine(" ")
+                GameTooltip:AddLine("Click Rival to flag EVERY member of this guild on your Radar HUD.", 0.55, 0.65, 0.75, true)
                 GameTooltip:Show()
             end)
             r:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -3425,7 +3772,7 @@ local cachedBGMatchID = nil
 local function buildBGFrame()
     if bgFrame then return bgFrame end
     local f = CreateFrame("Frame", "VigilanceBGFrame", UIParent, "BackdropTemplate")
-    f:SetSize(300, 108)
+    f:SetSize(308, 124)
     local pos = (VG.db and VG.db.bgPos) or { point = "TOPRIGHT", x = -220, y = -110 }
     f:SetPoint(pos.point or "TOPRIGHT", UIParent, pos.point or "TOPRIGHT", pos.x or -220, pos.y or -110)
     f:SetFrameStrata("HIGH")
@@ -3504,6 +3851,14 @@ local function buildBGFrame()
     line2:SetFont(STANDARD_TEXT_FONT, 9, "")
     f._line2 = line2
 
+    local lineHeal = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    lineHeal:SetPoint("TOPLEFT", 10, -89)
+    lineHeal:SetPoint("RIGHT", -10, 0)
+    lineHeal:SetJustifyH("LEFT")
+    lineHeal:SetWordWrap(false)
+    lineHeal:SetFont(STANDARD_TEXT_FONT, 9, "OUTLINE")
+    f._lineHeal = lineHeal
+
     local footer = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     footer:SetPoint("BOTTOMLEFT", 10, 6)
     footer:SetPoint("RIGHT", -10, 0)
@@ -3520,6 +3875,16 @@ local function buildBGFrame()
         local myMeta = CLASS_META[getPlayerClassToken()]
         GameTooltip:AddLine("Vigilance — Enemy BG Roster (" .. d.total .. ") · vs. " .. (myMeta and myMeta.label or "You"), 0.22, 0.74, 0.97)
         GameTooltip:AddDoubleLine((prof.counterFull or "Key Counters") .. ":", tostring(d.drainers), 0.85, 0.90, 0.95, 0.96, 0.36, 0.36)
+        if d.healers and #d.healers > 0 then
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine("ACTIVE HEALERS — Kill Priority (" .. #d.healers .. "):", 0.20, 0.83, 0.60)
+            for hi = 1, math.min(#d.healers, 6) do
+                local h = d.healers[hi]
+                GameTooltip:AddDoubleLine("  [HEAL] " .. tostring(h.name),
+                    string.format("%s · %s healed", tostring(h.classLabel or "?"), formatHP(h.heal or 0)),
+                    0.89, 0.91, 0.94, 0.20, 0.83, 0.60)
+            end
+        end
         local function addGroup(title, list, r, g, b)
             if #list == 0 then return end
             GameTooltip:AddLine(" ")
@@ -3558,6 +3923,7 @@ local function readEnemyBGRoster()
 
     for i = 1, n do
         local name, faction, classToken, classLoc
+        local dmgDone, healDone = 0, 0
         if C_PvP and C_PvP.GetScoreInfo then
             local ok, info = pcall(C_PvP.GetScoreInfo, i)
             if ok and type(info) == "table" then
@@ -3565,30 +3931,55 @@ local function readEnemyBGRoster()
                 faction = info.faction
                 classToken = info.classToken
                 classLoc = info.className
+                dmgDone = (type(info.damageDone) == "number" and not isSecret(info.damageDone)) and info.damageDone or 0
+                healDone = (type(info.healingDone) == "number" and not isSecret(info.healingDone)) and info.healingDone or 0
             end
         end
         if (not name) and GetBattlefieldScore then
-            local ok, bName, _, _, _, _, bFaction, _, bClass, bToken = pcall(GetBattlefieldScore, i)
+            local ok, bName, _, _, _, _, bFaction, _, bClass, bToken, bDmg, bHeal = pcall(GetBattlefieldScore, i)
             if ok then
                 name = bName
                 faction = bFaction
                 classLoc = bClass
                 classToken = bToken
+                dmgDone = (type(bDmg) == "number" and not isSecret(bDmg)) and bDmg or 0
+                healDone = (type(bHeal) == "number" and not isSecret(bHeal)) and bHeal or 0
             end
         end
         if name and (not isSecret(name)) and faction == enemyFactionID then
+            local cleanName = tostring(name):gsub("%s*%-%s*[^%s]+$", "")
             local m = getMatchup(classToken or classLoc)
+            local normTok = normalizeClassToken(classToken or classLoc)
+            local isHealer = (HEALER_CLASSES[normTok] == true)
+                and ((healDone >= 1500 and healDone >= (dmgDone * 0.65)) or healDone >= 4000)
             table.insert(enemies, {
-                name = tostring(name):gsub("%s*%-%s*[^%s]+$", ""),
-                classFile = classToken or "",
+                name = cleanName,
+                classFile = normTok or classToken or "",
                 classLabel = classLoc or m.label,
                 short = m.short,
                 tier = m.tier,
                 note = m.note,
                 drainer = m.drainer,
+                dmg = dmgDone,
+                heal = healDone,
+                isHealer = isHealer,
             })
         end
     end
+    -- Update live BG Healer Watch lookup table for Radar HUD badges
+    local newHealers = {}
+    for _, e in ipairs(enemies) do
+        if e.isHealer then
+            newHealers[normKey(e.name)] = {
+                name = e.name,
+                classToken = e.classFile,
+                classLabel = e.classLabel,
+                heal = e.heal or 0,
+                dmg = e.dmg or 0,
+            }
+        end
+    end
+    bgActiveHealers = newHealers
     return enemies
 end
 
@@ -3868,13 +4259,16 @@ end
 local function summarizeAndRenderBG(enemies, isPreview)
     local f = buildBGFrame()
     local byTier = { MEAN = {}, SLOG = {}, GOOD = {} }
+    local healers = {}
     local drainers = 0
     local rivalCount = 0
     for _, e in ipairs(enemies) do
         table.insert(byTier[e.tier] or byTier.SLOG, e)
         if e.drainer then drainers = drainers + 1 end
+        if e.isHealer then table.insert(healers, e) end
         if getStanding(e.name, nil) == "RIVAL" then rivalCount = rivalCount + 1 end
     end
+    table.sort(healers, function(a, b) return (a.heal or 0) > (b.heal or 0) end)
 
     local total = #enemies
     local nMean, nSlog, nGood = #byTier.MEAN, #byTier.SLOG, #byTier.GOOD
@@ -3885,6 +4279,7 @@ local function summarizeAndRenderBG(enemies, isPreview)
         nGood = nGood,
         drainers = drainers,
         byTier = byTier,
+        healers = healers,
     }
 
     f._hdr:SetText(isPreview and "VIGILANCE // BG MATCHUP (PREVIEW)" or "VIGILANCE // BG MATCHUP")
@@ -3896,6 +4291,7 @@ local function summarizeAndRenderBG(enemies, isPreview)
         f._counts:SetText("|cff64748bClick Refresh or open Scoreboard (Shift+Space)|r")
         f._line1:SetText("")
         f._line2:SetText("")
+        if f._lineHeal then f._lineHeal:SetText("") end
         f._footer:SetText("Shift-Drag to move · Hover for enemy breakdown")
         f:Show()
         return
@@ -3939,6 +4335,18 @@ local function summarizeAndRenderBG(enemies, isPreview)
 
     f._line1:SetText("|cfff87171Mean:|r " .. fmtTierClasses(byTier.MEAN))
     f._line2:SetText("|cff34d399Good:|r " .. fmtTierClasses(byTier.GOOD) .. "   |cfff59e0bSlog:|r " .. fmtTierClasses(byTier.SLOG))
+    if f._lineHeal then
+        if #healers > 0 then
+            local hParts = {}
+            for hi = 1, math.min(2, #healers) do
+                table.insert(hParts, string.format("%s (%s)", healers[hi].name, formatHP(healers[hi].heal or 0)))
+            end
+            if #healers > 2 then table.insert(hParts, "+" .. (#healers - 2)) end
+            f._lineHeal:SetText("|cff34d399Healers (" .. #healers .. "):|r " .. table.concat(hParts, ", "))
+        else
+            f._lineHeal:SetText("|cff64748bHealers: watching scoreboard...|r")
+        end
+    end
     if (not isPreview) and activeBGMatch then
         f._footer:SetText(string.format("You: |cff34d399%d KB|r · %d HK · |cfff87171%d D|r  |cff64748b(%d foes · Hover)|r",
             activeBGMatch.kb or 0, activeBGMatch.hk or 0, activeBGMatch.deaths or 0, total))
@@ -4235,16 +4643,27 @@ evFrame:SetScript("OnEvent", function(_, event, arg1)
         if threatFrame then threatFrame:Hide() end
         if isInBattleground() then
             chatBGWinner = nil
+            bgActiveHealers = {}
             if RequestBattlefieldScoreData then pcall(RequestBattlefieldScoreData) end
-            C_Timer.After(1.5, VG.RefreshBGForecast)
+            C_Timer.After(1.5, function()
+                if isInBattleground() then
+                    local m = ensureActiveBGMatch()
+                    if m then announceBGBriefing(m) end
+                    VG.RefreshBGForecast()
+                end
+            end)
         else
             activeBGMatch = nil
             chatBGWinner = nil
             cachedBGEnemies = nil
             cachedBGMatchID = nil
+            bgActiveHealers = {}
             lastBGData = nil
             if bgFrame then bgFrame:Hide() end
             C_Timer.After(1.0, sweepVisibleNameplates)
+            if event == "ZONE_CHANGED_NEW_AREA" then
+                C_Timer.After(0.8, announceZoneBriefing)
+            end
         end
 
     elseif event == "NAME_PLATE_UNIT_ADDED" then
@@ -4393,8 +4812,19 @@ SlashCmdList["VIGILANCE"] = function(msg)
                 tostring(activeBGMatch.bgName), tostring(activeBGMatch.result),
                 activeBGMatch.kb or 0, activeBGMatch.hk or 0, activeBGMatch.deaths or 0, activeBGMatch.eventDeaths or 0))
         end
-    elseif cmd == "book" or cmd == "grudge" or cmd == "grudges" or cmd == "rivals" or cmd == "history" or cmd == "kills" or cmd == "killlog" or cmd == "bglog" or cmd == "traffic" or cmd == "heat" or cmd == "matchups" or cmd == "matchup" then
-        if cmd == "history" then
+    elseif cmd == "brief" or cmd == "briefing" then
+        lastBriefZone = nil
+        lastBriefAt = 0
+        if isInBattleground() then
+            local m = ensureActiveBGMatch()
+            if m then lastBriefBGMatchID = nil; announceBGBriefing(m) end
+        else
+            announceZoneBriefing()
+        end
+    elseif cmd == "book" or cmd == "grudge" or cmd == "grudges" or cmd == "rivals" or cmd == "guilds" or cmd == "guild" or cmd == "history" or cmd == "kills" or cmd == "killlog" or cmd == "bglog" or cmd == "traffic" or cmd == "heat" or cmd == "matchups" or cmd == "matchup" then
+        if cmd == "guilds" or cmd == "guild" then
+            bookTab = "GUILDS"
+        elseif cmd == "history" then
             bookTab = "HISTORY"
         elseif cmd == "kills" or cmd == "killlog" then
             bookTab = "KILLS"
