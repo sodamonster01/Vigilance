@@ -1,6 +1,6 @@
 local ADDON_NAME, VG = ...
 
-VG.VERSION = "0.9.1"
+VG.VERSION = "0.10.0"
 
 -- =========================================================================
 -- UNIVERSAL 9x9 CLASSIC VANILLA CLASS MATCHUP ENGINE (Auto-Detected)
@@ -563,6 +563,7 @@ end
 local function initDB()
     if type(VigilanceDB) ~= "table" then VigilanceDB = {} end
     if VigilanceDB.sound == nil then VigilanceDB.sound = true end
+    if VigilanceDB.rivalPing == nil then VigilanceDB.rivalPing = true end
     if VigilanceDB.onlyAtOrAbove == nil then VigilanceDB.onlyAtOrAbove = true end
     if VigilanceDB.enabled == nil then VigilanceDB.enabled = true end
     if type(VigilanceDB.threatPos) ~= "table" then
@@ -803,8 +804,9 @@ end
 
 local refreshMapOverlay -- forward declaration
 local getCombinedTrafficZones -- forward declaration
+local getStanding -- forward declaration
 
-local function recordMapEvent(kind, who, classLabel, level)
+local function recordMapEvent(kind, who, classLabel, level, guild)
     if not VG.db or type(VG.db.mapEvents) ~= "table" then return nil end
     if isInAnyInstance() then return nil end
     local mapID, x, y = getPlayerMapCoords()
@@ -819,6 +821,7 @@ local function recordMapEvent(kind, who, classLabel, level)
         zone    = getCurrentZone(),
         subZone = getCurrentSubZone(),
         who     = (type(who) == "string" and who ~= "") and who or nil,
+        guild   = (type(guild) == "string" and guild ~= "") and guild or nil,
         class   = (type(classLabel) == "string" and classLabel ~= "") and classLabel or nil,
         level   = (type(level) == "number") and level or nil,
         myLvl   = safeCall(UnitLevel, "player") or 1,
@@ -908,6 +911,52 @@ local function ensureMapOverlayFrames()
     return true
 end
 
+-- Shared zone-pin tooltip handlers (one closure for all pins; per-pin data stored on the frame)
+local function onMapPinEnter(self)
+    local ev = self._ev
+    if type(ev) ~= "table" then return end
+    local viewedName = self._viewedName or ""
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    if ev.kind == "PVP_KILL" then
+        GameTooltip:AddLine("WORLD PVP KILL" .. (ev.isPreview and " (Preview)" or ""), 0.20, 0.83, 0.60)
+    elseif ev.kind == "PVP_DEATH" then
+        GameTooltip:AddLine("WORLD PVP DEATH" .. (ev.isPreview and " (Preview)" or ""), 1.00, 0.22, 0.22)
+    elseif ev.kind == "PVE_DEATH" then
+        GameTooltip:AddLine("PVE DEATH" .. (ev.isPreview and " (Preview)" or ""), 0.72, 0.78, 0.86)
+    else
+        GameTooltip:AddLine("WORLD PVP SKIRMISH" .. (ev.isPreview and " (Preview)" or ""), 0.96, 0.62, 0.04)
+    end
+    if self._standing == "RIVAL" then
+        local pGrudge = self._pGrudge
+        local gNote = self._gNote
+        local wl = pGrudge and string.format(" · %dW-%dL", pGrudge.wins or 0, pGrudge.losses or 0) or ""
+        local srcTag = (self._gSrc == "GUILD") and "GUILD RIVAL" or "RIVAL"
+        GameTooltip:AddDoubleLine("Grudge Standing:", "[" .. srcTag .. wl .. "]", 0.75, 0.82, 0.90, 1.00, 0.84, 0.00)
+        if type(gNote) == "string" and gNote ~= "" then
+            GameTooltip:AddLine("  Note: \"" .. gNote .. "\"", 1.00, 0.84, 0.00, true)
+        end
+    end
+    if ev.who then
+        local lvlS = (ev.level == -1) and "??" or (ev.level and ("L" .. tostring(ev.level)) or "")
+        local clS = ev.class and (" " .. ev.class) or ""
+        GameTooltip:AddDoubleLine("Opponent:", string.format("%s (%s%s)", ev.who, lvlS, clS),
+            0.75, 0.82, 0.90, 1, 1, 1)
+    end
+    local loc = (ev.subZone and ev.subZone ~= "" and ev.subZone ~= ev.zone)
+        and (tostring(ev.zone or viewedName) .. " — " .. ev.subZone) or tostring(ev.zone or viewedName)
+    GameTooltip:AddDoubleLine("Spot:", string.format("%s (%.1f, %.1f)", loc, (ev.x or 0) * 100, (ev.y or 0) * 100),
+        0.75, 0.82, 0.90, 0.85, 0.90, 0.95)
+    if ev.myLvl then
+        GameTooltip:AddDoubleLine("Character:", string.format("%s (L%d) · %s", tostring(ev.char or "You"), ev.myLvl, formatAgo(ev.t)),
+            0.75, 0.82, 0.90, 0.58, 0.64, 0.72)
+    end
+    GameTooltip:Show()
+end
+
+local function onMapPinLeave()
+    GameTooltip:Hide()
+end
+
 refreshMapOverlay = function()
     if not VG.db or not WorldMapFrame or not WorldMapFrame:IsShown() then return end
     if not ensureMapOverlayFrames() then return end
@@ -981,6 +1030,18 @@ refreshMapOverlay = function()
             elseif ev.kind == "PVE_DEATH" then pveCnt = pveCnt + 1
             elseif ev.kind == "PVP_FIGHT" then fCnt = fCnt + 1 end
 
+            local standing, gNote, gSrc = nil, nil, nil
+            if ev.who then
+                local gGuess = ev.guild
+                if (not gGuess or gGuess == "") and VG.db and VG.db.seen then
+                    local sRec = VG.db.seen[normKey(ev.who)]
+                    if type(sRec) == "table" and sRec.guild then gGuess = sRec.guild end
+                end
+                standing, gNote, gSrc = getStanding(ev.who, gGuess)
+            end
+            local isRivalPin = (standing == "RIVAL")
+            local pGrudge = (isRivalPin and ev.who and VG.db and VG.db.grudges) and VG.db.grudges[normKey(ev.who)] or nil
+
             local pin = mapPins[idx]
             if not pin then
                 pin = CreateFrame("Button", nil, mapOverlay, "BackdropTemplate")
@@ -989,16 +1050,34 @@ refreshMapOverlay = function()
                 sk:SetAllPoints(pin)
                 sk:SetTexture("Interface\\TargetingFrame\\UI-TargetingFrame-Skull")
                 pin._skull = sk
+                local rt = pin:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+                rt:SetPoint("BOTTOMRIGHT", 4, -3)
+                rt:SetFont(STANDARD_TEXT_FONT, 8, "OUTLINE")
+                rt:SetTextColor(1.00, 0.84, 0.00, 1)
+                rt:SetText("R")
+                pin._rivalTag = rt
+                pin:SetScript("OnEnter", onMapPinEnter)
+                pin:SetScript("OnLeave", onMapPinLeave)
                 mapPins[idx] = pin
             end
+            pin._ev = ev
+            pin._standing = standing
+            pin._gNote = gNote
+            pin._gSrc = gSrc
+            pin._pGrudge = pGrudge
+            pin._viewedName = viewedName
 
             pin:ClearAllPoints()
             pin:SetPoint("CENTER", mapOverlay, "TOPLEFT", (ev.x or 0.5) * cw, -((ev.y or 0.5) * ch))
-            pin:SetFrameLevel(2525)
+            pin:SetFrameLevel(isRivalPin and 2528 or 2525)
 
             if ev.kind == "PVP_DEATH" then
-                pin:SetSize(16, 16)
-                pin:SetBackdrop(nil)
+                pin:SetSize(isRivalPin and 18 or 16, isRivalPin and 18 or 16)
+                if isRivalPin then
+                    styleBox(pin, { 0.12, 0.04, 0.04, 0.85 }, COLORS.gold)
+                else
+                    pin:SetBackdrop(nil)
+                end
                 pin._skull:SetVertexColor(1.00, 0.20, 0.20, 1.00)
                 pin._skull:Show()
             elseif ev.kind == "PVE_DEATH" then
@@ -1007,43 +1086,18 @@ refreshMapOverlay = function()
                 pin._skull:SetVertexColor(0.72, 0.78, 0.86, 0.92)
                 pin._skull:Show()
             elseif ev.kind == "PVP_KILL" then
-                pin:SetSize(11, 11)
+                pin:SetSize(isRivalPin and 13 or 11, isRivalPin and 13 or 11)
                 pin._skull:Hide()
-                styleBox(pin, { 0.16, 0.85, 0.55, 0.95 }, { 0.04, 0.18, 0.12, 1 })
+                styleBox(pin, { 0.16, 0.85, 0.55, 0.95 }, isRivalPin and COLORS.gold or { 0.04, 0.18, 0.12, 1 })
             else -- PVP_FIGHT
-                pin:SetSize(10, 10)
+                pin:SetSize(isRivalPin and 12 or 10, isRivalPin and 12 or 10)
                 pin._skull:Hide()
-                styleBox(pin, { 0.96, 0.62, 0.04, 0.92 }, { 0.25, 0.14, 0.02, 1 })
+                styleBox(pin, { 0.96, 0.62, 0.04, 0.92 }, isRivalPin and COLORS.gold or { 0.25, 0.14, 0.02, 1 })
+            end
+            if pin._rivalTag then
+                pin._rivalTag:SetShown(isRivalPin)
             end
 
-            pin:SetScript("OnEnter", function(self)
-                GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-                if ev.kind == "PVP_KILL" then
-                    GameTooltip:AddLine("WORLD PVP KILL" .. (ev.isPreview and " (Preview)" or ""), 0.20, 0.83, 0.60)
-                elseif ev.kind == "PVP_DEATH" then
-                    GameTooltip:AddLine("WORLD PVP DEATH" .. (ev.isPreview and " (Preview)" or ""), 1.00, 0.22, 0.22)
-                elseif ev.kind == "PVE_DEATH" then
-                    GameTooltip:AddLine("PVE DEATH" .. (ev.isPreview and " (Preview)" or ""), 0.72, 0.78, 0.86)
-                else
-                    GameTooltip:AddLine("WORLD PVP SKIRMISH" .. (ev.isPreview and " (Preview)" or ""), 0.96, 0.62, 0.04)
-                end
-                if ev.who then
-                    local lvlS = (ev.level == -1) and "??" or (ev.level and ("L" .. tostring(ev.level)) or "")
-                    local clS = ev.class and (" " .. ev.class) or ""
-                    GameTooltip:AddDoubleLine("Opponent:", string.format("%s (%s%s)", ev.who, lvlS, clS),
-                        0.75, 0.82, 0.90, 1, 1, 1)
-                end
-                local loc = (ev.subZone and ev.subZone ~= "" and ev.subZone ~= ev.zone)
-                    and (tostring(ev.zone or viewedName) .. " — " .. ev.subZone) or tostring(ev.zone or viewedName)
-                GameTooltip:AddDoubleLine("Spot:", string.format("%s (%.1f, %.1f)", loc, (ev.x or 0) * 100, (ev.y or 0) * 100),
-                    0.75, 0.82, 0.90, 0.85, 0.90, 0.95)
-                if ev.myLvl then
-                    GameTooltip:AddDoubleLine("Character:", string.format("%s (L%d) · %s", tostring(ev.char or "You"), ev.myLvl, formatAgo(ev.t)),
-                        0.75, 0.82, 0.90, 0.58, 0.64, 0.72)
-                end
-                GameTooltip:Show()
-            end)
-            pin:SetScript("OnLeave", function() GameTooltip:Hide() end)
             pin:Show()
         end
 
@@ -1304,7 +1358,7 @@ end
 -- =========================================================================
 -- GRUDGE BOOK & ENCOUNTER MEMORY HELPERS
 -- =========================================================================
-local function getStanding(name, guild)
+getStanding = function(name, guild)
     if not VG.db then return nil, nil, nil end
     local nk = normKey(name)
     if nk ~= "" and VG.db.grudges[nk] then
@@ -1653,6 +1707,8 @@ local threats = {}           -- [key] = threat record
 local engaged = {}           -- [key] = recently engaged living enemy players (for zero-CLEU kill log)
 local lastPingByKey = {}     -- [key] = timestamp
 local lastTargetPingByKey = {}
+local lastRivalChatByKey = {}
+local rivalFlashUntil = 0
 local lastSpottedEnemy = nil -- fallback target for `/vig rival` right after spotting someone
 local lastAggressor = nil    -- last enemy targeting you (for Last Aggressor death prompt)
 local aggPromptFrame = nil
@@ -1803,7 +1859,7 @@ local function renderThreats()
     else
         bc = TIER_COLOR[top.tier] or COLORS.crimson
     end
-    styleBox(f, COLORS.bg, bc)
+    styleBox(f, (rivalFlashUntil and GetTime() < rivalFlashUntil) and { 0.16, 0.12, 0.03, 0.97 } or COLORS.bg, bc)
     f._hdr:SetTextColor(bc[1], bc[2], bc[3], 1)
 
     local prefix = previewActive and "PREVIEW · " or ""
@@ -2030,7 +2086,7 @@ local function recordWorldPvPKill(info)
     if VG.db.pvpRecord and VG.db.pvpRecord.world then
         VG.db.pvpRecord.world.kills = (VG.db.pvpRecord.world.kills or 0) + 1
     end
-    recordMapEvent("PVP_KILL", entry.victim, entry.classLabel, entry.isSkull and -1 or entry.level)
+    recordMapEvent("PVP_KILL", entry.victim, entry.classLabel, entry.isSkull and -1 or entry.level, entry.guild)
 
     -- Auto-increment W score if victim is a tagged RIVAL in Grudge Book
     local rivalMsg = ""
@@ -2289,7 +2345,7 @@ local function inspectEnemyUnit(unit, isSweep)
             local lastF = lastFightPinByKey[key] or 0
             if (now - lastF) >= FIGHT_PIN_COOLDOWN then
                 lastFightPinByKey[key] = now
-                recordMapEvent("PVP_FIGHT", name, classLoc or mEng.label, isSkull and -1 or numLvl)
+                recordMapEvent("PVP_FIGHT", name, classLoc or mEng.label, isSkull and -1 or numLvl, guildName)
             end
         end
     end
@@ -2351,6 +2407,24 @@ local function inspectEnemyUnit(unit, isSweep)
             zone = getCurrentZone(),
             t = now,
         }
+    end
+
+    -- Rival proximity visual flash + 60s anti-spam chat ping
+    if standing == "RIVAL" and (now - (lastRivalChatByKey[key] or 0)) >= 60 then
+        lastRivalChatByKey[key] = now
+        rivalFlashUntil = GetTime() + 2.6
+        if C_Timer and C_Timer.After then
+            C_Timer.After(2.7, renderThreats)
+        end
+        if VG.db.rivalPing ~= false then
+            local lTag = isSkull and "??" or ("L" .. tostring(numLvl or "?"))
+            local gRec = VG.db.grudges and VG.db.grudges[key]
+            local wlTag = (gRec and ((gRec.wins or 0) > 0 or (gRec.losses or 0) > 0))
+                and string.format(" · %dW-%dL", gRec.wins or 0, gRec.losses or 0) or ""
+            local noteTag = (grudgeNote and grudgeNote ~= "") and (" — " .. grudgeNote) or ""
+            print(string.format("|cffffd700[Vigilance RIVAL NEARBY]|r %s (%s %s%s)%s",
+                name, lTag, classLoc or m.label, wlTag, noteTag))
+        end
     end
 
     -- Sound alerts: silent for TRUCE (unless they target you!), sharp chime for TARGETING YOU / RIVAL / RUN / TWINK / MEAN
@@ -4656,6 +4730,16 @@ evFrame:SetScript("OnEvent", function(_, event, arg1)
                             engaged[k] = nil
                         end
                     end
+                    -- Prune stale per-enemy ping/chat cooldown stamps (all cooldowns are << 600s)
+                    for k, t in pairs(lastPingByKey) do
+                        if (now - (t or 0)) > 600 then lastPingByKey[k] = nil end
+                    end
+                    for k, t in pairs(lastTargetPingByKey) do
+                        if (now - (t or 0)) > 600 then lastTargetPingByKey[k] = nil end
+                    end
+                    for k, t in pairs(lastRivalChatByKey) do
+                        if (now - (t or 0)) > 600 then lastRivalChatByKey[k] = nil end
+                    end
                 end
             end)
         end
@@ -4744,7 +4828,7 @@ evFrame:SetScript("OnEvent", function(_, event, arg1)
         elseif not isInAnyInstance() then
             local killer = resolveWorldPvPKiller()
             if killer then
-                recordMapEvent("PVP_DEATH", killer.name, killer.classLabel, killer.isSkull and -1 or killer.level)
+                recordMapEvent("PVP_DEATH", killer.name, killer.classLabel, killer.isSkull and -1 or killer.level, killer.guild)
                 recordWorldPvPDeath(killer)
                 showLastAggressorPrompt(killer)
             else
@@ -4958,6 +5042,9 @@ SlashCmdList["VIGILANCE"] = function(msg)
     elseif cmd == "sound" then
         VG.db.sound = not VG.db.sound
         print("|cff38bdf8[Vigilance]|r Alert sound: " .. (VG.db.sound and "ON" or "OFF"))
+    elseif cmd == "rivalping" then
+        VG.db.rivalPing = (VG.db.rivalPing == false)
+        print("|cff38bdf8[Vigilance]|r RIVAL NEARBY chat ping: " .. (VG.db.rivalPing and "ON" or "OFF (flash still shown)"))
     elseif cmd == "level" or cmd == "all" then
         VG.db.onlyAtOrAbove = not VG.db.onlyAtOrAbove
         print("|cff38bdf8[Vigilance]|r Threat filter: " .. (VG.db.onlyAtOrAbove and ">= Your Level (or ?? Skull)" or "ALL Enemy Players"))
@@ -4997,6 +5084,7 @@ SlashCmdList["VIGILANCE"] = function(msg)
         print("  /vig guild rival/truce/clear [note] — mark target's <Guild>")
         print("  /vig test — preview & Shift-Drag HUD panels")
         print("  /vig sound — toggle alert chime (" .. (VG.db and VG.db.sound and "ON" or "OFF") .. ")")
+        print("  /vig rivalping — toggle RIVAL NEARBY chat ping (" .. ((VG.db and VG.db.rivalPing == false) and "OFF" or "ON") .. ")")
         print("  /vig level — toggle >= Your Level vs ALL (" .. (VG.db and VG.db.onlyAtOrAbove and ">= Your Level" or "ALL") .. ")")
     end
 end
