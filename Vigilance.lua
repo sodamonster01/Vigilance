@@ -1,6 +1,6 @@
 local ADDON_NAME, VG = ...
 
-VG.VERSION = "0.10.0"
+VG.VERSION = "0.11.0"
 
 -- =========================================================================
 -- UNIVERSAL 9x9 CLASSIC VANILLA CLASS MATCHUP ENGINE (Auto-Detected)
@@ -566,6 +566,17 @@ local function initDB()
     if VigilanceDB.rivalPing == nil then VigilanceDB.rivalPing = true end
     if VigilanceDB.onlyAtOrAbove == nil then VigilanceDB.onlyAtOrAbove = true end
     if VigilanceDB.enabled == nil then VigilanceDB.enabled = true end
+    -- Breaker Panel module switches (new keys). Traffic & briefings used to ride on the
+    -- `enabled` radar toggle, so seed them from it to preserve each user's current behavior.
+    local legacyRadarOn = (VigilanceDB.enabled ~= false)
+    if VigilanceDB.targetAlert == nil then VigilanceDB.targetAlert = true end
+    if VigilanceDB.twinkAlerts == nil then VigilanceDB.twinkAlerts = true end
+    if VigilanceDB.entryBriefing == nil then VigilanceDB.entryBriefing = legacyRadarOn end
+    if VigilanceDB.mapOverlay == nil then VigilanceDB.mapOverlay = true end
+    if VigilanceDB.trackTraffic == nil then VigilanceDB.trackTraffic = legacyRadarOn end
+    if VigilanceDB.trackKD == nil then VigilanceDB.trackKD = true end
+    if VigilanceDB.bgForecast == nil then VigilanceDB.bgForecast = true end
+    if VigilanceDB.unitTooltips == nil then VigilanceDB.unitTooltips = true end
     if type(VigilanceDB.threatPos) ~= "table" then
         VigilanceDB.threatPos = { point = "TOP", x = 0, y = -110 }
     end
@@ -715,7 +726,7 @@ local function ensureSessionBucket(zone, hour)
 end
 
 local function tickTrafficMinute()
-    if not VG.db or not VG.db.enabled then return end
+    if not VG.db or VG.db.trackTraffic == false then return end
     if isInAnyInstance() then return end
     local zone = getCurrentZone()
     if not zone or zone == "" or zone == "Azeroth" then return end
@@ -726,7 +737,7 @@ local function tickTrafficMinute()
 end
 
 local function recordTrafficEnemy(name, zone)
-    if not VG.db or not VG.db.enabled then return end
+    if not VG.db or VG.db.trackTraffic == false then return end
     if isInAnyInstance() then return end
     local nk = normKey(name)
     if nk == "" or not zone or zone == "" or zone == "Azeroth" then return end
@@ -959,6 +970,12 @@ end
 
 refreshMapOverlay = function()
     if not VG.db or not WorldMapFrame or not WorldMapFrame:IsShown() then return end
+    if VG.db.mapOverlay == false then
+        -- Breaker OFF: overlay (pins + continent bubbles are its children) and toolbar stay hidden
+        if mapOverlay then mapOverlay:Hide() end
+        if mapToolbar then mapToolbar:Hide() end
+        return
+    end
     if not ensureMapOverlayFrames() then return end
 
     local mode = VG.db.mapMode or "ALL"
@@ -1607,8 +1624,9 @@ local function buildGuildRollup()
     return out
 end
 
-local function announceZoneBriefing()
-    if not VG.db or not VG.db.enabled then return end
+local function announceZoneBriefing(force)
+    if not VG.db then return end
+    if VG.db.entryBriefing == false and force ~= true then return end
     if isInAnyInstance() then return end
     local zone = getCurrentZone()
     if not zone or zone == "" or NON_BG_CITIES[normKey(zone)] then return end
@@ -1666,8 +1684,9 @@ local function announceZoneBriefing()
     print(string.format("|cff38bdf8[Vigilance]|r Entering |cffffffff%s|r — %s", zone, table.concat(parts, " · ")))
 end
 
-local function announceBGBriefing(matchRec)
-    if not VG.db or not VG.db.enabled or not matchRec or not matchRec.bgName then return end
+local function announceBGBriefing(matchRec, force)
+    if not VG.db or not matchRec or not matchRec.bgName then return end
+    if VG.db.entryBriefing == false and force ~= true then return end
     if lastBriefBGMatchID == matchRec.id then return end
     lastBriefBGMatchID = matchRec.id
 
@@ -1802,8 +1821,16 @@ end
 
 local function renderThreats()
     local f = buildThreatFrame()
+    -- Threat Radar HUD breaker: OFF hides the frame and skips all rendering (manual preview still allowed)
+    if (not previewActive) and VG.db and not VG.db.enabled then
+        f:Hide()
+        return
+    end
     local now = time()
     local active = {}
+    local tgtOn = not (VG.db and VG.db.targetAlert == false)
+    local twinkOn = not (VG.db and VG.db.twinkAlerts == false)
+    local healOn = not (VG.db and VG.db.bgForecast == false)
     for k, rec in pairs(threats) do
         if (not previewActive) and (now - (rec.seenAt or 0)) > THREAT_TTL then
             threats[k] = nil
@@ -1813,7 +1840,12 @@ local function renderThreats()
             rec.standing = tag
             rec.grudgeNote = note
             rec.grudgeSrc = src
-            local hInfo = isInBattleground() and bgActiveHealers[normKey(rec.name)] or nil
+            -- Re-apply Target-You / Twink breakers live from the raw scan flags
+            if rec._rawTgt == nil then rec._rawTgt = rec.targetingYou and true or false end
+            if rec._rawTwink == nil then rec._rawTwink = rec.isTwink and true or false end
+            rec.targetingYou = rec._rawTgt and tgtOn
+            rec.isTwink = rec._rawTwink and twinkOn
+            local hInfo = (healOn and isInBattleground()) and bgActiveHealers[normKey(rec.name)] or nil
             rec.isBGHealer = (hInfo ~= nil)
             rec.bgHealDone = hInfo and hInfo.heal or 0
             table.insert(active, rec)
@@ -2198,6 +2230,7 @@ end
 
 local function handleHonorGainChat(msg)
     if isInBattleground() or type(msg) ~= "string" or msg == "" then return end
+    if VG.db and VG.db.trackKD == false then return end -- World PvP K/D Logging breaker
     local rawName = msg:match("^(.+)%s+dies[,%.!]") or msg:match("^(.+)%s+dies%s")
     if not rawName or rawName == "" then return end
     rawName = rawName:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):match("^%s*(.-)%s*$")
@@ -2254,6 +2287,7 @@ local function checkUnitDeathKill(unit)
     if not eng then return end
     engaged[nk] = nil
 
+    if VG.db and VG.db.trackKD == false then return end -- World PvP K/D Logging breaker
     if (now - (eng.seenAliveAt or 0)) > ENGAGED_TTL then return end
     local inCombatNow = safeCall(UnitAffectingCombat, "player") == true
     if not (eng.wasTarget or eng.wasTargetingYou or eng.inCombat or inCombatNow) then return end
@@ -2281,8 +2315,15 @@ local function checkUnitDeathKill(unit)
     })
 end
 
+-- Scanning feeds three independent breakers: Threat Radar HUD (`enabled`), K/D logging
+-- (`trackKD`, needs engagement memory) and Enemy Traffic (`trackTraffic`).
+local function isEnemyScanNeeded()
+    if not VG.db then return false end
+    return (VG.db.enabled and true or false) or (VG.db.trackKD ~= false) or (VG.db.trackTraffic ~= false)
+end
+
 local function inspectEnemyUnit(unit, isSweep)
-    if not VG.db or not VG.db.enabled then return end
+    if not isEnemyScanNeeded() then return end
     if isInBattleground() then return end
     if type(unit) ~= "string" or unit == "" then return end
 
@@ -2323,6 +2364,7 @@ local function inspectEnemyUnit(unit, isSweep)
         local mEng = getMatchup(classFile)
         local prevEng = engaged[key]
         local _, _, _, engTwink = evaluateTwinkHP(unit, classFile, numLvl)
+        if VG.db.twinkAlerts == false then engTwink = false end
         engaged[key] = {
             name            = name,
             guild           = guildName or (prevEng and prevEng.guild) or (seenRec and seenRec.guild) or "",
@@ -2350,8 +2392,32 @@ local function inspectEnemyUnit(unit, isSweep)
         end
     end
 
-    -- RIVALs and anyone actively TARGETING YOU always bypass the level floor
-    local bypassLevel = (standing == "RIVAL") or targetingYou
+    local isRun = isSkull or (numLvl and numLvl >= (myLvl + RUN_LEVEL_DIFF)) or false
+    local m = getMatchup(classFile)
+
+    -- Last Aggressor (death attribution & prompt) always uses the raw targeting flag,
+    -- independent of the Target-You Escalation and Threat Radar breakers.
+    if targetingYou then
+        lastAggressor = {
+            name = name,
+            guild = guildName or (seenRec and seenRec.guild) or "",
+            level = numLvl,
+            isSkull = isSkull,
+            classLabel = classLoc or m.label,
+            tier = isRun and "RUN" or m.tier,
+            zone = getCurrentZone(),
+            t = now,
+        }
+    end
+
+    -- Threat Radar HUD breaker OFF: stop here (no HUD, no pings, no rival chat)
+    if not VG.db.enabled then return end
+
+    local tgtOn = (VG.db.targetAlert ~= false)
+    local effTargeting = targetingYou and tgtOn
+
+    -- RIVALs and anyone actively TARGETING YOU (when escalation is ON) bypass the level floor
+    local bypassLevel = (standing == "RIVAL") or effTargeting
     if (not bypassLevel) and VG.db.onlyAtOrAbove and (not isSkull) and numLvl and numLvl < myLvl then
         return
     end
@@ -2361,13 +2427,12 @@ local function inspectEnemyUnit(unit, isSweep)
         previewActive = false
     end
 
-    local maxHP, baseHP, hpPctAbove, isTwink = evaluateTwinkHP(unit, classFile, numLvl)
-    local isRun = isSkull or (numLvl and numLvl >= (myLvl + RUN_LEVEL_DIFF)) or false
+    local maxHP, baseHP, hpPctAbove, rawTwink = evaluateTwinkHP(unit, classFile, numLvl)
+    local isTwink = rawTwink and (VG.db.twinkAlerts ~= false)
     local lvlDiff = numLvl and (numLvl - myLvl) or nil
-    local m = getMatchup(classFile)
     local prev = threats[key]
     local isNew = (prev == nil)
-    local newlyTargeting = targetingYou and (not prev or not prev.targetingYou)
+    local newlyTargeting = effTargeting and (not prev or not prev.targetingYou)
 
     local rec = {
         name = name,
@@ -2384,11 +2449,13 @@ local function inspectEnemyUnit(unit, isSweep)
         standing = standing,
         grudgeNote = grudgeNote,
         grudgeSrc = grudgeSrc,
-        targetingYou = targetingYou,
+        targetingYou = effTargeting,
+        _rawTgt = targetingYou and true or false,
         maxHP = maxHP,
         baseHP = baseHP,
         hpPctAbove = hpPctAbove,
         isTwink = isTwink,
+        _rawTwink = rawTwink and true or false,
         seenCount = (seenRec and seenRec.count) or 1,
         prevZone = seenRec and seenRec.prevZone or nil,
         prevLevel = seenRec and seenRec.prevLevel or nil,
@@ -2396,7 +2463,7 @@ local function inspectEnemyUnit(unit, isSweep)
     }
     threats[key] = rec
     lastSpottedEnemy = rec
-    if targetingYou or unit == "target" then
+    if unit == "target" then
         lastAggressor = {
             name = rec.name,
             guild = rec.guild,
@@ -2523,7 +2590,7 @@ local function showLastAggressorPrompt(agg)
 end
 
 local function sweepVisibleNameplates()
-    if not VG.db or not VG.db.enabled or isInBattleground() then return end
+    if not isEnemyScanNeeded() or isInBattleground() then return end
     if not C_NamePlate or not C_NamePlate.GetNamePlates then return end
     local ok, plates = pcall(C_NamePlate.GetNamePlates)
     if not ok or type(plates) ~= "table" then return end
@@ -2589,6 +2656,34 @@ local function applyMatchupChangeToLiveHUD()
     end
 end
 
+-- Book header gear (Breaker Panel) handlers: hoisted, shared, no per-build closures
+local GEAR_TINT     = { 0.86, 0.80, 0.64, 1 }  -- warm silver/gold
+local GEAR_TINT_HOT = { 1.00, 0.56, 0.30, 1 }  -- bright crimson-gold
+
+local function bookGear_OnClick()
+    if VG.ToggleBreakerPanel then VG.ToggleBreakerPanel() end
+end
+
+local function bookGear_OnEnter(self)
+    if self._tex then self._tex:SetVertexColor(GEAR_TINT_HOT[1], GEAR_TINT_HOT[2], GEAR_TINT_HOT[3], 1) end
+    if self.SetBackdropBorderColor then
+        self:SetBackdropBorderColor(COLORS.crimson[1], COLORS.crimson[2], COLORS.crimson[3], 1)
+    end
+    GameTooltip:SetOwner(self, "ANCHOR_BOTTOMLEFT")
+    GameTooltip:AddLine("Breaker Panel", 1.00, 0.84, 0.00)
+    GameTooltip:AddLine("Flip any Vigilance module ON or OFF.", 0.85, 0.90, 0.95, true)
+    GameTooltip:AddLine("/vig breakers", 0.50, 0.58, 0.68)
+    GameTooltip:Show()
+end
+
+local function bookGear_OnLeave(self)
+    if self._tex then self._tex:SetVertexColor(GEAR_TINT[1], GEAR_TINT[2], GEAR_TINT[3], 1) end
+    if self.SetBackdropBorderColor then
+        self:SetBackdropBorderColor(COLORS.border[1], COLORS.border[2], COLORS.border[3], 1)
+    end
+    GameTooltip:Hide()
+end
+
 local function buildBookFrame()
     if bookFrame then return bookFrame end
     local f = CreateFrame("Frame", "VigilanceBookFrame", UIParent, "BackdropTemplate")
@@ -2619,6 +2714,23 @@ local function buildBookFrame()
 
     local closeBtn = makeButton(hdr, "×", 20, 18, function() f:Hide() end)
     closeBtn:SetPoint("RIGHT", -5, 0)
+
+    -- Breaker Panel gear: 22x20, 4px left of the close button (title is LEFT-anchored, no overlap)
+    local gearBtn = CreateFrame("Button", nil, hdr, "BackdropTemplate")
+    gearBtn:SetSize(22, 20)
+    gearBtn:SetPoint("RIGHT", closeBtn, "LEFT", -4, 0)
+    styleBox(gearBtn, COLORS.panel, COLORS.border)
+    local gearTex = gearBtn:CreateTexture(nil, "ARTWORK")
+    gearTex:SetSize(14, 14)
+    gearTex:SetPoint("CENTER", 0, 0)
+    gearTex:SetTexture("Interface\\Buttons\\UI-OptionsButton")
+    gearTex:SetVertexColor(GEAR_TINT[1], GEAR_TINT[2], GEAR_TINT[3], 1)
+    gearBtn._tex = gearTex
+    gearBtn:RegisterForClicks("LeftButtonUp")
+    gearBtn:SetScript("OnClick", bookGear_OnClick)
+    gearBtn:SetScript("OnEnter", bookGear_OnEnter)
+    gearBtn:SetScript("OnLeave", bookGear_OnLeave)
+    f._gearBtn = gearBtn
 
     local tabGrudges = makeButton(f, "RIVALS", 52, 20, function()
         bookTab = "GRUDGES"
@@ -2864,22 +2976,21 @@ local function buildBookFrame()
     local radarBtn = makeButton(cfgBar, "Radar: ON", 68, 18, function()
         if not VG.db then return end
         VG.db.enabled = not VG.db.enabled
-        if not VG.db.enabled and threatFrame then threatFrame:Hide() end
-        refreshBookFrame()
+        if VG.ApplyBreakers then VG.ApplyBreakers() else refreshBookFrame() end
     end)
     radarBtn:SetPoint("RIGHT", previewBtn, "LEFT", -4, 0)
     radarBtn._label:SetFont(STANDARD_TEXT_FONT, 8, "")
     attachTooltip(radarBtn, function()
         local on = VG.db and VG.db.enabled
         GameTooltip:AddLine("Enemy Radar: " .. (on and "ON" or "OFF"), on and 0.20 or 0.96, on and 0.83 or 0.36, on and 0.60 or 0.36)
-        GameTooltip:AddLine("Master toggle for the live nearby-enemy radar HUD and open-world traffic tracking.", 0.82, 0.88, 0.94, true)
+        GameTooltip:AddLine("Toggles the live nearby-enemy radar HUD and its alerts. Traffic, K/D logging and briefings have their own switches in the Breaker Panel (gear icon).", 0.82, 0.88, 0.94, true)
     end)
     cfgBar._radarBtn = radarBtn
 
     local soundBtn = makeButton(cfgBar, "Sound: ON", 68, 18, function()
         if not VG.db then return end
         VG.db.sound = not VG.db.sound
-        refreshBookFrame()
+        if VG.ApplyBreakers then VG.ApplyBreakers() else refreshBookFrame() end
     end)
     soundBtn:SetPoint("RIGHT", radarBtn, "LEFT", -4, 0)
     soundBtn._label:SetFont(STANDARD_TEXT_FONT, 8, "")
@@ -2893,7 +3004,7 @@ local function buildBookFrame()
     local filterBtn = makeButton(cfgBar, "Filter: >=Lvl", 82, 18, function()
         if not VG.db then return end
         VG.db.onlyAtOrAbove = not VG.db.onlyAtOrAbove
-        refreshBookFrame()
+        if VG.ApplyBreakers then VG.ApplyBreakers() else refreshBookFrame() end
     end)
     filterBtn:SetPoint("RIGHT", soundBtn, "LEFT", -4, 0)
     filterBtn._label:SetFont(STANDARD_TEXT_FONT, 8, "")
@@ -3794,6 +3905,7 @@ end
 -- =========================================================================
 local function onUnitTooltip(tooltip)
     if not tooltip or not VG.db then return end
+    if VG.db.unitTooltips == false then return end -- Player Tooltip Notes breaker
     if InCombatLockdown and InCombatLockdown() then return end
     if not tooltip.GetUnit then return end
     local okU, _, unit = pcall(tooltip.GetUnit, tooltip)
@@ -4440,6 +4552,14 @@ function VG.RefreshBGForecast()
         return
     end
     syncBattlegroundRecord()
+    -- BG Forecast & HUD breaker OFF: match log / BG K/D keep syncing above, but the HUD,
+    -- roster forecast and [HEAL] healer spotter stand down.
+    if VG.db and VG.db.bgForecast == false then
+        bgActiveHealers = {}
+        lastBGData = nil
+        if bgFrame then bgFrame:Hide() end
+        return
+    end
     local enemies = readEnemyBGRoster()
     local curMatchID = (activeBGMatch and activeBGMatch.id) or getCurrentZone()
     if #enemies > 0 then
@@ -4596,6 +4716,453 @@ local function ensureMinimapButton()
 end
 
 -- =========================================================================
+-- 6. BREAKER PANEL (Modular ON/OFF switch for every Vigilance module)
+-- =========================================================================
+-- Every key below is a real VigilanceDB boolean read by the feature it names.
+-- Reused existing keys: enabled, sound, rivalPing, onlyAtOrAbove, showMinimap.
+local BREAKER_DEFS = {
+    { section = "RADAR & ALERTS" },
+    {
+        key  = "enabled",
+        name = "Threat Radar HUD",
+        desc = "The floating nearby-enemy radar: MEAN / SLOG / GOOD / RUN threat cards built from nameplate, mouseover and target scans.",
+        off  = "The radar frame hides at once and stops scanning for alerts or rendering. Audio pings, Rival chat pings and Target-You flashes go quiet with it. K/D logging, traffic and Seen history keep running if their own breakers are ON.",
+        cmd  = "/vig toggle",
+    },
+    {
+        key  = "sound",
+        name = "Audio Threat Pings",
+        desc = "Plays a chime when a new threat enters the radar, and a sharp ready-check alarm for Rivals, RUN-level enemies, Twinks, MEAN matchups and enemies targeting you.",
+        off  = "Every Vigilance sound is muted. Visual alerts don't change.",
+        cmd  = "/vig sound",
+    },
+    {
+        key  = "targetAlert",
+        name = "Target-You Escalation",
+        desc = "Marks enemies who are targeting you with a gold [TGT YOU!] badge, a TARGETING YOU! header, a gold border, top-of-list priority and an alarm. It also lets them past the level filter.",
+        off  = "Enemies targeting you look like any other threat: no badge, no gold escalation, no alarm. Kill and death attribution still use who targeted you.",
+    },
+    {
+        key  = "twinkAlerts",
+        name = "Twink Gear Alerts",
+        desc = "Compares each enemy's max HP with the normal quest-gear HP for their class and level, then flags anyone 30% or more above it with [TWINK +XX%] on the radar, in alert sounds and in the kill log.",
+        off  = "No [TWINK] badges, no twink sound priority, and no [TWINK] tag on new kill log entries. Max HP still shows in the radar tooltip.",
+    },
+    {
+        key  = "rivalPing",
+        name = "Rival Chat Pings",
+        desc = "Prints a gold [Vigilance RIVAL NEARBY] line in chat, at most once a minute per Rival, with your W-L score and grudge note.",
+        off  = "No chat line. The gold Rival flash on the radar HUD still fires.",
+        cmd  = "/vig rivalping",
+    },
+    {
+        key  = "onlyAtOrAbove",
+        name = "Only Same/Higher Level",
+        desc = "The radar only shows enemies at or above your level. ?? Skulls, Rivals and enemies targeting you always show.",
+        off  = "The radar shows every enemy player, whatever their level.",
+        cmd  = "/vig level",
+    },
+    {
+        key  = "entryBriefing",
+        name = "Zone & BG Briefings",
+        desc = "Prints a chat briefing when you enter a zone (enemies/hr, zone K-D, Rivals seen there) or a Battleground (career W-L, K/D, average KB/HK).",
+        off  = "No automatic briefings. /vig brief still prints one when you ask.",
+        cmd  = "/vig brief",
+    },
+    { section = "WORLD MAP & TRACKING" },
+    {
+        key  = "mapOverlay",
+        name = "World Map PvP Pins",
+        desc = "Kill, death and skirmish pins on zone maps, danger bubbles on continent maps, and the VIG MAP filter toolbar on the World Map.",
+        off  = "The overlay, pins, bubbles and toolbar leave the World Map at once. New map events are still saved.",
+        cmd  = "/vig maptest",
+    },
+    {
+        key  = "trackTraffic",
+        name = "Enemy Traffic Tracking",
+        desc = "Records unique enemy sightings per zone for each hour of the day (each enemy counted at most once per 15 min). This feeds the TRAFFIC forecast and zone briefings.",
+        off  = "No new traffic minutes or sightings are recorded. Traffic data you already have is kept.",
+        cmd  = "/vig traffic",
+    },
+    {
+        key  = "trackKD",
+        name = "World PvP K/D Logging",
+        desc = "Logs your open-world kills (seen dying or from honor gains) and PvP deaths in your World K/D, kill log, death log and map pins.",
+        off  = "Kills and deaths aren't logged automatically. /vig kill still logs one by hand. Battleground records aren't affected.",
+        cmd  = "/vig kd  ·  /vig kill",
+    },
+    { section = "BATTLEGROUNDS & UI" },
+    {
+        key  = "bgForecast",
+        name = "BG Forecast & HUD",
+        desc = "The Battleground matchup HUD: lobby verdict, MEAN / SLOG / GOOD class breakdown, healer watch, and the [HEAL] healer badge on the radar.",
+        off  = "The BG HUD hides at once and the healer spotter stops. Your BG match log and K/D still record.",
+        cmd  = "/vig bg",
+    },
+    {
+        key  = "unitTooltips",
+        name = "Player Tooltip Notes",
+        desc = "Adds Vigilance lines to enemy player tooltips: [RUN] warnings, RIVAL / TRUCE notes and how many times you've seen them.",
+        off  = "Enemy tooltips show only the normal game text.",
+    },
+    {
+        key  = "showMinimap",
+        name = "Minimap Icon",
+        desc = "The round VIG button on the minimap ring. Left-click opens the Grudge Book, right-click opens the Kill / BG log, drag to move it.",
+        off  = "The minimap button hides at once. Use /vig book or the gear icon instead.",
+        cmd  = "/vig minimap",
+    },
+}
+
+-- MINIMAL = quiet Grudge Book + World PvP K/D log
+local BREAKER_MINIMAL_OFF = {
+    "enabled", "sound", "targetAlert", "twinkAlerts", "rivalPing",
+    "entryBriefing", "mapOverlay", "bgForecast", "unitTooltips",
+}
+local BREAKER_MINIMAL_ON = { "showMinimap", "trackKD" }
+
+-- Single table keeps the main chunk well under Lua 5.1's 200-local limit
+local BRK = {
+    onTrack   = { 0.10, 0.56, 0.34, 0.95 },
+    onBorder  = { 0.20, 0.85, 0.52, 1 },
+    offTrack  = { 0.16, 0.18, 0.22, 0.95 },
+    offBorder = { 0.35, 0.38, 0.44, 0.90 },
+    bg        = { 0.030, 0.035, 0.050, 0.97 },  -- obsidian
+    hdrBg     = { 0.085, 0.045, 0.055, 0.98 },
+    edge      = { 0.45, 0.14, 0.16, 1.00 },     -- dark crimson
+    card      = { 0.055, 0.070, 0.098, 0.95 },
+    cardHi    = { 0.095, 0.070, 0.085, 0.98 },
+}
+
+local breakerPanel = nil
+local refreshBreakerPanel -- forward declaration
+local applyBreakers       -- forward declaration
+
+local function isBreakerOn(key)
+    if not VG.db then return true end
+    return VG.db[key] ~= false and VG.db[key] ~= nil
+end
+
+local function setBreaker(key, value)
+    if not VG.db or type(key) ~= "string" then return end
+    VG.db[key] = value and true or false
+end
+
+local function paintBreakerRow(row)
+    local def = row and row._def
+    if not def then return end
+    local on = isBreakerOn(def.key)
+    local sw = row._switch
+    local tr = on and BRK.onTrack or BRK.offTrack
+    local bd = on and BRK.onBorder or BRK.offBorder
+    sw:SetBackdropColor(tr[1], tr[2], tr[3], tr[4])
+    sw:SetBackdropBorderColor(bd[1], bd[2], bd[3], bd[4])
+    sw._thumb:ClearAllPoints()
+    sw._txt:ClearAllPoints()
+    if on then
+        sw._thumb:SetPoint("RIGHT", sw, "RIGHT", -3, 0)
+        sw._thumb:SetVertexColor(0.93, 1.00, 0.95, 1)
+        sw._thumbEdge:SetVertexColor(0.05, 0.30, 0.18, 1)
+        sw._txt:SetPoint("LEFT", sw, "LEFT", 7, 0)
+        sw._txt:SetText("ON")
+        sw._txt:SetTextColor(0.92, 1.00, 0.95, 1)
+        row._name:SetTextColor(COLORS.text[1], COLORS.text[2], COLORS.text[3], 1)
+    else
+        sw._thumb:SetPoint("LEFT", sw, "LEFT", 3, 0)
+        sw._thumb:SetVertexColor(0.46, 0.49, 0.55, 1)
+        sw._thumbEdge:SetVertexColor(0.10, 0.11, 0.14, 1)
+        sw._txt:SetPoint("RIGHT", sw, "RIGHT", -7, 0)
+        sw._txt:SetText("OFF")
+        sw._txt:SetTextColor(0.62, 0.66, 0.72, 1)
+        row._name:SetTextColor(COLORS.muted[1], COLORS.muted[2], COLORS.muted[3], 1)
+    end
+end
+
+local function breakerRow_OnEnter(self)
+    local def = self._def
+    if not def then return end
+    self:SetBackdropColor(BRK.cardHi[1], BRK.cardHi[2], BRK.cardHi[3], BRK.cardHi[4])
+    self:SetBackdropBorderColor(COLORS.crimson[1], COLORS.crimson[2], COLORS.crimson[3], 1)
+    local on = isBreakerOn(def.key)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:AddDoubleLine(def.name, on and "[ON]" or "[OFF]",
+        1.00, 0.84, 0.00,
+        on and 0.20 or 0.62, on and 0.85 or 0.66, on and 0.52 or 0.72)
+    GameTooltip:AddLine(def.desc, 0.85, 0.90, 0.95, true)
+    GameTooltip:AddLine(" ")
+    GameTooltip:AddLine("When OFF: " .. def.off, 0.96, 0.62, 0.42, true)
+    if def.cmd then
+        GameTooltip:AddLine("Slash: " .. def.cmd, 0.22, 0.74, 0.97, true)
+    end
+    GameTooltip:AddLine("Click anywhere on this row to flip it.", 0.50, 0.58, 0.68)
+    GameTooltip:Show()
+end
+
+local function breakerRow_OnLeave(self)
+    self:SetBackdropColor(BRK.card[1], BRK.card[2], BRK.card[3], BRK.card[4])
+    self:SetBackdropBorderColor(COLORS.border[1], COLORS.border[2], COLORS.border[3], 1)
+    GameTooltip:Hide()
+end
+
+local function breakerRow_OnClick(self)
+    local key = self._key
+    if not key or not VG.db then return end
+    setBreaker(key, not isBreakerOn(key))
+    applyBreakers()
+    if GameTooltip:IsOwned(self) then breakerRow_OnEnter(self) end
+end
+
+local function breakerAllOn_OnClick()
+    for _, def in ipairs(BREAKER_DEFS) do
+        if def.key then setBreaker(def.key, true) end
+    end
+    applyBreakers()
+    print("|cff38bdf8[Vigilance]|r Breaker Panel: |cff34d399ALL modules ON|r.")
+end
+
+local function breakerMinimal_OnClick()
+    for _, k in ipairs(BREAKER_MINIMAL_OFF) do setBreaker(k, false) end
+    for _, k in ipairs(BREAKER_MINIMAL_ON) do setBreaker(k, true) end
+    applyBreakers()
+    print("|cff38bdf8[Vigilance]|r Breaker Panel: |cff94a3b8MINIMAL|r. Quiet Grudge Book + World PvP K/D log only.")
+end
+
+local function breakerClose_OnClick()
+    if breakerPanel then breakerPanel:Hide() end
+end
+
+local function breakerPanel_OnShow()
+    if refreshBreakerPanel then refreshBreakerPanel() end
+end
+
+local function buildBreakerPanel()
+    if breakerPanel then return breakerPanel end
+    local f = CreateFrame("Frame", "VigilanceBreakerPanel", UIParent, "BackdropTemplate")
+    f:SetSize(450, 480)
+    f:SetPoint("CENTER", UIParent, "CENTER", 0, 10)
+    f:SetFrameStrata("DIALOG")
+    f:SetToplevel(true)
+    f:SetClampedToScreen(true)
+    f:EnableMouse(true)
+    f:SetMovable(true)
+    f:RegisterForDrag("LeftButton")
+    f:SetScript("OnDragStart", f.StartMoving)
+    f:SetScript("OnDragStop", f.StopMovingOrSizing)
+    styleBox(f, BRK.bg, COLORS.crimson)
+    tinsert(UISpecialFrames, "VigilanceBreakerPanel")
+
+    local hdr = CreateFrame("Frame", nil, f, "BackdropTemplate")
+    hdr:SetHeight(28)
+    hdr:SetPoint("TOPLEFT", 1, -1)
+    hdr:SetPoint("TOPRIGHT", -1, -1)
+    styleBox(hdr, BRK.hdrBg, BRK.edge)
+
+    local title = hdr:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    title:SetPoint("LEFT", 10, 0)
+    title:SetFont(STANDARD_TEXT_FONT, 11, "OUTLINE")
+    title:SetTextColor(COLORS.crimson[1], COLORS.crimson[2], COLORS.crimson[3], 1)
+    title:SetText("VIGILANCE // BREAKER PANEL")
+
+    local closeBtn = makeButton(hdr, "×", 20, 18, breakerClose_OnClick)
+    closeBtn:SetPoint("RIGHT", -5, 0)
+
+    local minimalBtn = makeButton(hdr, "MINIMAL", 58, 18, breakerMinimal_OnClick)
+    minimalBtn:SetPoint("RIGHT", closeBtn, "LEFT", -4, 0)
+    minimalBtn._label:SetFont(STANDARD_TEXT_FONT, 8, "")
+    attachTooltip(minimalBtn, {
+        title = "MINIMAL",
+        lines = {
+            "Strips Vigilance down to a quiet Grudge Book + World PvP K/D log.",
+            { "OFF: Threat Radar HUD, Audio Pings, Target-You, Twink Alerts, Rival Chat Pings, Zone/BG Briefings, World Map Pins, BG Forecast & HUD, Tooltip Notes.", 0.96, 0.62, 0.42 },
+            { "ON: Minimap Icon, World PvP K/D Logging. Traffic and the level filter stay as they are.", 0.20, 0.85, 0.52 },
+        },
+    }, "ANCHOR_BOTTOM")
+
+    local allOnBtn = makeButton(hdr, "ALL ON", 50, 18, breakerAllOn_OnClick)
+    allOnBtn:SetPoint("RIGHT", minimalBtn, "LEFT", -4, 0)
+    allOnBtn._label:SetFont(STANDARD_TEXT_FONT, 8, "")
+    attachTooltip(allOnBtn, {
+        title = "ALL ON",
+        lines = { "Turns every breaker ON and applies the change right away." },
+    }, "ANCHOR_BOTTOM")
+
+    local sub = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    sub:SetPoint("TOPLEFT", 12, -37)
+    sub:SetPoint("RIGHT", -12, 0)
+    sub:SetJustifyH("LEFT")
+    sub:SetFont(STANDARD_TEXT_FONT, 9, "")
+    sub:SetTextColor(COLORS.muted[1], COLORS.muted[2], COLORS.muted[3], 1)
+    sub:SetText("Green = ON  ·  Grey = OFF  ·  Hover any row for full description")
+
+    local sf = CreateFrame("ScrollFrame", nil, f, "UIPanelScrollFrameTemplate")
+    sf:SetPoint("TOPLEFT", 10, -54)
+    sf:SetPoint("BOTTOMRIGHT", -30, 30)
+    if sf.SetClipsChildren then sf:SetClipsChildren(true) end
+    local content = CreateFrame("Frame", nil, sf)
+    content:SetSize(410, 1)
+    sf:SetScrollChild(content)
+
+    f._rows = {}
+    local y = 0
+    for _, def in ipairs(BREAKER_DEFS) do
+        if def.section then
+            local sh = content:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+            sh:SetPoint("TOPLEFT", 4, -(y + 7))
+            sh:SetFont(STANDARD_TEXT_FONT, 10, "OUTLINE")
+            sh:SetTextColor(COLORS.crimson[1], COLORS.crimson[2], COLORS.crimson[3], 1)
+            sh:SetText(def.section)
+            local ln = content:CreateTexture(nil, "ARTWORK")
+            ln:SetTexture("Interface\\Buttons\\WHITE8x8")
+            ln:SetVertexColor(BRK.edge[1], BRK.edge[2], BRK.edge[3], 0.85)
+            ln:SetHeight(1)
+            ln:SetPoint("LEFT", sh, "RIGHT", 8, 0)
+            ln:SetPoint("RIGHT", content, "RIGHT", -4, 0)
+            y = y + 24
+        else
+            local row = CreateFrame("Button", nil, content, "BackdropTemplate")
+            row:SetHeight(32)
+            row:SetPoint("TOPLEFT", content, "TOPLEFT", 0, -y)
+            row:SetPoint("TOPRIGHT", content, "TOPRIGHT", 0, -y)
+            styleBox(row, BRK.card, COLORS.border)
+            row:RegisterForClicks("LeftButtonUp")
+            row._key = def.key
+            row._def = def
+
+            local nm = row:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+            nm:SetPoint("LEFT", 12, 0)
+            nm:SetPoint("RIGHT", -72, 0)
+            nm:SetJustifyH("LEFT")
+            nm:SetWordWrap(false)
+            nm:SetFont(STANDARD_TEXT_FONT, 11, "")
+            nm:SetText(def.name)
+            row._name = nm
+
+            -- Tactile switch: mouse-transparent so the whole row (switch included) is one click target
+            local sw = CreateFrame("Frame", nil, row, "BackdropTemplate")
+            sw:SetSize(54, 20)
+            sw:SetPoint("RIGHT", -10, 0)
+            sw:EnableMouse(false)
+            styleBox(sw, BRK.offTrack, BRK.offBorder)
+            local edge = sw:CreateTexture(nil, "ARTWORK")
+            edge:SetTexture("Interface\\Buttons\\WHITE8x8")
+            edge:SetSize(16, 16)
+            local thumb = sw:CreateTexture(nil, "OVERLAY")
+            thumb:SetTexture("Interface\\Buttons\\WHITE8x8")
+            thumb:SetSize(14, 14)
+            edge:SetPoint("CENTER", thumb, "CENTER", 0, 0)
+            local txt = sw:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            txt:SetFont(STANDARD_TEXT_FONT, 9, "OUTLINE")
+            sw._thumb = thumb
+            sw._thumbEdge = edge
+            sw._txt = txt
+            row._switch = sw
+
+            row:SetScript("OnClick", breakerRow_OnClick)
+            row:SetScript("OnEnter", breakerRow_OnEnter)
+            row:SetScript("OnLeave", breakerRow_OnLeave)
+            table.insert(f._rows, row)
+            y = y + 34
+        end
+    end
+    content:SetHeight(y + 2)
+
+    local foot = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    foot:SetPoint("BOTTOMLEFT", 12, 10)
+    foot:SetFont(STANDARD_TEXT_FONT, 9, "")
+    foot:SetTextColor(COLORS.muted[1], COLORS.muted[2], COLORS.muted[3], 1)
+    foot:SetText("Flips apply instantly and persist across /reload.")
+
+    local count = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    count:SetPoint("BOTTOMRIGHT", -12, 10)
+    count:SetFont(STANDARD_TEXT_FONT, 9, "OUTLINE")
+    f._count = count
+
+    f:SetScript("OnShow", breakerPanel_OnShow)
+    f:Hide()
+    breakerPanel = f
+    return f
+end
+
+refreshBreakerPanel = function()
+    if not breakerPanel or not breakerPanel:IsShown() then return end
+    local onCnt, total = 0, 0
+    for _, row in ipairs(breakerPanel._rows) do
+        paintBreakerRow(row)
+        total = total + 1
+        if isBreakerOn(row._key) then onCnt = onCnt + 1 end
+    end
+    if breakerPanel._count then
+        breakerPanel._count:SetText(string.format("|cff34d399%d ON|r  ·  |cff94a3b8%d OFF|r", onCnt, total - onCnt))
+    end
+end
+
+-- Enforce every breaker on live frames/state immediately (safe to call any time, in or out of combat:
+-- all frames touched are Vigilance-owned, non-secure frames).
+local function applyBreakersCore()
+    if not VG.db then return end
+
+    -- Threat Radar HUD
+    if not VG.db.enabled and not previewActive then
+        threats = {}
+        if threatFrame then threatFrame:Hide() end
+    end
+
+    -- BG Forecast & HUD (+ [HEAL] healer spotter)
+    if VG.db.bgForecast == false then
+        bgActiveHealers = {}
+        lastBGData = nil
+        if bgFrame then bgFrame:Hide() end
+    elseif isInBattleground() then
+        VG.RefreshBGForecast()
+    end
+
+    -- Re-render the radar so Target-You / Twink / [HEAL] gates take effect on visible cards
+    if next(threats) ~= nil then renderThreats() end
+
+    -- World Map PvP Pins (overlay, pins, continent bubbles, toolbar)
+    if VG.db.mapOverlay == false then
+        if mapOverlay then mapOverlay:Hide() end
+        if mapToolbar then mapToolbar:Hide() end
+    elseif WorldMapFrame and WorldMapFrame:IsShown() then
+        refreshMapOverlay()
+    end
+
+    -- Minimap Icon
+    ensureMinimapButton()
+
+    -- Keep the Grudge Book quick-settings bar in sync
+    refreshBookFrame()
+end
+
+applyBreakers = function()
+    local ok, err = pcall(applyBreakersCore)
+    if not ok then
+        print("|cfff87171[Vigilance]|r Breaker apply error: " .. tostring(err))
+    end
+    refreshBreakerPanel()
+end
+
+VG.ApplyBreakers = applyBreakers
+VG.RefreshBreakerPanel = function() refreshBreakerPanel() end
+VG.IsBreakerOn = isBreakerOn
+
+function VG.OpenBreakerPanel()
+    local f = buildBreakerPanel()
+    if not f:IsShown() then f:Show() end
+    f:Raise()
+    refreshBreakerPanel()
+end
+
+function VG.ToggleBreakerPanel()
+    local f = buildBreakerPanel()
+    if f:IsShown() then
+        f:Hide()
+    else
+        VG.OpenBreakerPanel()
+    end
+end
+
+-- =========================================================================
 -- PREVIEW & SLASH COMMANDS (/vig, /vigilance)
 -- =========================================================================
 function VG.ShowPreview()
@@ -4645,7 +5212,11 @@ function VG.ShowPreview()
             tier = m.tier, note = m.note, drainer = m.counter,
         })
     end
-    summarizeAndRenderBG(sampleBG, true)
+    if not (VG.db and VG.db.bgForecast == false) then
+        summarizeAndRenderBG(sampleBG, true)
+    elseif bgFrame then
+        bgFrame:Hide()
+    end
     print("|cff38bdf8[Vigilance]|r Preview shown for " .. (CLASS_META[getPlayerClassToken()].label or "Your Class") .. " — Shift-Drag panels or click × to dismiss. /vig book opens your Grudge Book.")
 end
 
@@ -4828,8 +5399,10 @@ evFrame:SetScript("OnEvent", function(_, event, arg1)
         elseif not isInAnyInstance() then
             local killer = resolveWorldPvPKiller()
             if killer then
-                recordMapEvent("PVP_DEATH", killer.name, killer.classLabel, killer.isSkull and -1 or killer.level, killer.guild)
-                recordWorldPvPDeath(killer)
+                if VG.db and VG.db.trackKD ~= false then -- World PvP K/D Logging breaker
+                    recordMapEvent("PVP_DEATH", killer.name, killer.classLabel, killer.isSkull and -1 or killer.level, killer.guild)
+                    recordWorldPvPDeath(killer)
+                end
                 showLastAggressorPrompt(killer)
             else
                 recordMapEvent("PVE_DEATH", nil, nil, nil)
@@ -4882,9 +5455,11 @@ SlashCmdList["VIGILANCE"] = function(msg)
         VG.ShowPreview()
     elseif cmd == "maptest" or cmd == "map" then
         VG.ToggleMapPreview()
+    elseif cmd == "breakers" or cmd == "breaker" or cmd == "settings" or cmd == "config" or cmd == "options" then
+        VG.OpenBreakerPanel()
     elseif cmd == "minimap" then
         VG.db.showMinimap = not VG.db.showMinimap
-        ensureMinimapButton()
+        VG.ApplyBreakers()
         print("|cff38bdf8[Vigilance]|r Minimap button: " .. (VG.db.showMinimap and "SHOWN" or "HIDDEN"))
     elseif cmd == "kd" or cmd == "record" then
         local w = (VG.db and VG.db.pvpRecord and VG.db.pvpRecord.world) or {}
@@ -4925,11 +5500,12 @@ SlashCmdList["VIGILANCE"] = function(msg)
     elseif cmd == "brief" or cmd == "briefing" then
         lastBriefZone = nil
         lastBriefAt = 0
+        -- Manual briefing always works, even with the Zone & BG Briefings breaker OFF
         if isInBattleground() then
             local m = ensureActiveBGMatch()
-            if m then lastBriefBGMatchID = nil; announceBGBriefing(m) end
+            if m then lastBriefBGMatchID = nil; announceBGBriefing(m, true) end
         else
-            announceZoneBriefing()
+            announceZoneBriefing(true)
         end
     elseif cmd == "book" or cmd == "grudge" or cmd == "grudges" or cmd == "rivals" or cmd == "guilds" or cmd == "guild" or cmd == "history" or cmd == "kills" or cmd == "killlog" or cmd == "bglog" or cmd == "traffic" or cmd == "heat" or cmd == "matchups" or cmd == "matchup" then
         if cmd == "guilds" or cmd == "guild" then
@@ -5041,17 +5617,20 @@ SlashCmdList["VIGILANCE"] = function(msg)
         refreshBookFrame()
     elseif cmd == "sound" then
         VG.db.sound = not VG.db.sound
+        VG.ApplyBreakers()
         print("|cff38bdf8[Vigilance]|r Alert sound: " .. (VG.db.sound and "ON" or "OFF"))
     elseif cmd == "rivalping" then
         VG.db.rivalPing = (VG.db.rivalPing == false)
+        VG.ApplyBreakers()
         print("|cff38bdf8[Vigilance]|r RIVAL NEARBY chat ping: " .. (VG.db.rivalPing and "ON" or "OFF (flash still shown)"))
     elseif cmd == "level" or cmd == "all" then
         VG.db.onlyAtOrAbove = not VG.db.onlyAtOrAbove
+        VG.ApplyBreakers()
         print("|cff38bdf8[Vigilance]|r Threat filter: " .. (VG.db.onlyAtOrAbove and ">= Your Level (or ?? Skull)" or "ALL Enemy Players"))
     elseif cmd == "toggle" then
         VG.db.enabled = not VG.db.enabled
+        VG.ApplyBreakers()
         print("|cff38bdf8[Vigilance]|r World PvP Threat Radar: " .. (VG.db.enabled and "ENABLED" or "PAUSED"))
-        if not VG.db.enabled and threatFrame then threatFrame:Hide() end
     elseif cmd == "reset" then
         VG.db.threatPos = { point = "TOP", x = 0, y = -110 }
         VG.db.bgPos = { point = "TOPRIGHT", x = -220, y = -110 }
@@ -5065,12 +5644,16 @@ SlashCmdList["VIGILANCE"] = function(msg)
         end
         print("|cff38bdf8[Vigilance]|r Panel positions reset.")
     elseif cmd == "bg" then
+        if VG.db and VG.db.bgForecast == false then
+            print("|cff38bdf8[Vigilance]|r BG Forecast & HUD is OFF. Turn it back on in /vig breakers.")
+        end
         if RequestBattlefieldScoreData then pcall(RequestBattlefieldScoreData) end
         VG.RefreshBGForecast()
     else
         local myMeta = CLASS_META[getPlayerClassToken()]
         print("|cff38bdf8[Vigilance]|r v" .. VG.VERSION .. " — Universal World PvP Radar (" .. (myMeta and myMeta.label or "Auto-Class") .. "), PvP K/D Log & BG Forecast:")
         print("  /vig book — open Grudge Book, Matchups, World/BG K/D & Traffic")
+        print("  /vig breakers (or /vig settings) — open the Breaker Panel to flip any module ON/OFF")
         print("  /vig matchups — view & customize all 9 class matchups (+ your W-L vs each)")
         print("  /vig kd — print separated World PvP vs. Battleground K/D")
         print("  /vig kills — open World PvP Kills & Deaths directly")
