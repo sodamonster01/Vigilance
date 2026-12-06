@@ -6,3 +6,4 @@ ignore:
   - .gitignore
   - HANDOFF.md
   - README.md
+  - tests
