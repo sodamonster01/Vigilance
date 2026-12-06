@@ -2,7 +2,7 @@
 ## Title: Vigilance
 ## Notes: Universal 9-class World PvP threat radar, Zone & BG Entry Briefings, Grudge Book rivals/truces + Enemy Guild Vendettas, BG Healer Watch [HEAL], separated World/BG PvP K/D, Zone Enemy Traffic, World Map Death & PvP Heatmap, and class-aware BG Matchup Forecast for WoW: Forever.
 ## Author: Vaehl & Vane (Gemini)
-## Version: 0.11.0
+## Version: 0.12.0
 ## SavedVariables: VigilanceDB
 ## X-Curse-Project-ID: 1845243
 

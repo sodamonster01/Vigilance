@@ -1,6 +1,6 @@
 local ADDON_NAME, VG = ...
 
-VG.VERSION = "0.11.0"
+VG.VERSION = "0.12.0"
 
 -- =========================================================================
 -- UNIVERSAL 9x9 CLASSIC VANILLA CLASS MATCHUP ENGINE (Auto-Detected)
@@ -577,6 +577,8 @@ local function initDB()
     if VigilanceDB.trackKD == nil then VigilanceDB.trackKD = true end
     if VigilanceDB.bgForecast == nil then VigilanceDB.bgForecast = true end
     if VigilanceDB.unitTooltips == nil then VigilanceDB.unitTooltips = true end
+    if VigilanceDB.shiftOnlyTooltips == nil then VigilanceDB.shiftOnlyTooltips = false end
+    if VigilanceDB.loginBanner == nil then VigilanceDB.loginBanner = false end
     if type(VigilanceDB.threatPos) ~= "table" then
         VigilanceDB.threatPos = { point = "TOP", x = 0, y = -110 }
     end
@@ -705,6 +707,86 @@ local sessionTraffic = {}     -- [zone][hour 0..23] = { m = mins, e = uniqueEnem
 local trafficSeenWindow = {}  -- ["zone|normName"] = timestamp (15m dedupe)
 local trafficTickAccum = 0
 
+local VTraffic = { active = nil, ready = false }
+
+function VTraffic.Finish(reason)
+    local v = VTraffic.active
+    if not v or not VG.db then return end
+    v.seconds = math.max(0, GetTime() - v.startedClock)
+    v.startedClock = nil
+    v.endedAt = time()
+    v.interrupted = reason ~= "zone"
+    if type(VG.db.trafficVisits) ~= "table" then VG.db.trafficVisits = {} end
+    local visits = VG.db.trafficVisits[v.zone]
+    if type(visits) ~= "table" then visits = {}; VG.db.trafficVisits[v.zone] = visits end
+    table.insert(visits, v)
+    while #visits > 2 do table.remove(visits, 1) end
+    VTraffic.active = nil
+end
+
+function VTraffic.Sync(partialStart)
+    if not VG.db or not VTraffic.ready then return end
+    local enabled = VG.db.trackTraffic ~= false
+    local zone = enabled and not isInAnyInstance() and getCurrentZone() or nil
+    if zone == "" or zone == "Azeroth" then zone = nil end
+    local active = VTraffic.active
+    if active and active.zone ~= zone then
+        VTraffic.Finish(enabled and zone and "zone" or "interrupted")
+    end
+    if zone and not VTraffic.active then
+        VTraffic.active = {
+            zone = zone, startedAt = time(), startedClock = GetTime(),
+            sightings = 0, partialStart = partialStart and true or false,
+        }
+    end
+end
+
+function VTraffic.Recent(zone)
+    local result = {}
+    local visits = VG.db and VG.db.trafficVisits and VG.db.trafficVisits[zone]
+    if type(visits) == "table" then
+        for i = math.max(1, #visits - 1), #visits do
+            if type(visits[i]) == "table" then table.insert(result, visits[i]) end
+        end
+    end
+    local active = VTraffic.active
+    if active and active.zone == zone then
+        table.insert(result, {
+            startedAt = active.startedAt, seconds = math.max(0, GetTime() - active.startedClock),
+            sightings = active.sightings, partialStart = active.partialStart, ongoing = true,
+        })
+    end
+    while #result > 2 do table.remove(result, 1) end
+    return result
+end
+
+function VTraffic.Summary(zone)
+    local visits = VTraffic.Recent(zone)
+    if #visits == 0 then return "Recent visits: none recorded" end
+    local seconds, sightings, partial = 0, 0, false
+    for _, v in ipairs(visits) do
+        seconds = seconds + (tonumber(v.seconds) or 0)
+        sightings = sightings + (tonumber(v.sightings) or 0)
+        partial = partial or v.ongoing or v.partialStart or v.interrupted
+    end
+    local rate = seconds > 0 and sightings * 3600 / seconds or nil
+    local label = seconds < 600 and "low sample" or (rate >= 4 and "dangerous" or (rate >= 1 and "active" or "low traffic"))
+    local latest = visits[#visits]
+    local when = latest.ongoing and "ongoing" or formatAgo(latest.endedAt)
+    return string.format("Last %d visit%s: %s (%s; %d sightings in %.1fm%s; %s)",
+        #visits, #visits == 1 and "" or "s", rate and string.format("%.1f/hr", rate) or "rate unavailable",
+        label, sightings, seconds / 60, partial and "; partial" or "", when)
+end
+
+function VTraffic.AddTooltip(zone)
+    GameTooltip:AddLine(VTraffic.Summary(zone), 0.85, 0.90, 0.95, true)
+    for _, v in ipairs(VTraffic.Recent(zone)) do
+        local state = v.ongoing and "ongoing" or formatAgo(v.endedAt)
+        if v.ongoing or v.partialStart or v.interrupted then state = state .. ", partial" end
+        GameTooltip:AddLine(string.format("  %s: %d sightings in %.1fm", state, v.sightings or 0, (v.seconds or 0) / 60), 0.58, 0.64, 0.72, true)
+    end
+end
+
 local function getCurrentHour()
     local h = date and tonumber(date("%H"))
     return (type(h) == "number" and h >= 0 and h <= 23) and h or 0
@@ -727,6 +809,7 @@ end
 
 local function tickTrafficMinute()
     if not VG.db or VG.db.trackTraffic == false then return end
+    VTraffic.Sync(true)
     if isInAnyInstance() then return end
     local zone = getCurrentZone()
     if not zone or zone == "" or zone == "Azeroth" then return end
@@ -739,6 +822,7 @@ end
 local function recordTrafficEnemy(name, zone)
     if not VG.db or VG.db.trackTraffic == false then return end
     if isInAnyInstance() then return end
+    VTraffic.Sync(true)
     local nk = normKey(name)
     if nk == "" or not zone or zone == "" or zone == "Azeroth" then return end
     local now = time()
@@ -748,6 +832,9 @@ local function recordTrafficEnemy(name, zone)
         return
     end
     trafficSeenWindow[dKey] = now
+    if VTraffic.active and VTraffic.active.zone == zone then
+        VTraffic.active.sightings = VTraffic.active.sightings + 1
+    end
     local b = ensureSessionBucket(zone, getCurrentHour())
     if b then
         b.e = (b.e or 0) + 1
@@ -1120,7 +1207,8 @@ refreshMapOverlay = function()
 
         if mapToolbar and mapToolbar._stat then
             local tr = trafficByZone[viewedName]
-            local trStr = tr and string.format(" · %.1f/hr", tr.ratePerHr or 0) or ""
+            local trStr = tr and string.format(" · all %.1f/hr%s", tr.ratePerHr or 0, tr.lowSample and " low sample" or "")
+                or " · traffic unknown"
             local prevTag = mapPreviewEvents and " [TEST]" or ""
             mapToolbar._stat:SetText(string.format("%dK · %dD · %dF%s%s", kCnt, pdCnt + pveCnt, fCnt, trStr, prevTag))
         end
@@ -1217,9 +1305,16 @@ refreshMapOverlay = function()
                     GameTooltip:AddDoubleLine("PvP Skirmishes:", tostring(g.fights), 0.75, 0.82, 0.90, 0.96, 0.62, 0.04)
                     local tr = trafficByZone[g.zone]
                     if tr then
-                        GameTooltip:AddDoubleLine("Enemy Traffic:", string.format("%.1f enemies/hr (%d seen)", tr.ratePerHr or 0, tr.totalEnemies or 0),
+                        GameTooltip:AddDoubleLine("Recorded Traffic:", string.format("%.1f/hr (%d sightings in %dm)", tr.ratePerHr or 0, tr.totalEnemies or 0, tr.totalMins),
                             0.75, 0.82, 0.90, 0.22, 0.74, 0.97)
+                        if tr.lowSample then
+                            GameTooltip:AddLine("Low sample: fewer than 10 minutes recorded.", 0.96, 0.62, 0.04, true)
+                        end
+                        GameTooltip:AddLine("Aggregate traffic has no visit dates. Low traffic does not mean safe. Aggregate sightings may credit a minimum of 1 minute.", 0.58, 0.64, 0.72, true)
+                    else
+                        GameTooltip:AddLine("Traffic unknown: no recorded data. This does not mean safe.", 0.58, 0.64, 0.72, true)
                     end
+                    VTraffic.AddTooltip(g.zone)
                     if #g.recent > 0 then
                         GameTooltip:AddLine(" ")
                         GameTooltip:AddLine("Recent Events:", 0.58, 0.64, 0.72)
@@ -1634,12 +1729,13 @@ local function announceZoneBriefing(force)
     if lastBriefZone == zone and (now - lastBriefAt) < 600 then return end
 
     local zLow = normKey(zone)
-    local rate, mins = nil, 0
+    local rate, mins, sightings = nil, 0, 0
     if getCombinedTrafficZones then
         for _, tr in ipairs(getCombinedTrafficZones()) do
             if normKey(tr.zone) == zLow then
                 rate = tr.ratePerHr
                 mins = tr.totalMins or 0
+                sightings = tr.totalEnemies or 0
                 break
             end
         end
@@ -1663,7 +1759,9 @@ local function announceZoneBriefing(force)
         end
     end
 
-    if (not rate or mins < 3) and zKills == 0 and zDeaths == 0 and zRivals == 0 then
+    local recentVisits = VTraffic.Recent(zone)
+    local hasPastVisit = #recentVisits > 1 or (#recentVisits == 1 and not recentVisits[1].ongoing)
+    if (not rate or mins < 3) and not hasPastVisit and zKills == 0 and zDeaths == 0 and zRivals == 0 then
         return
     end
     lastBriefZone = zone
@@ -1672,9 +1770,12 @@ local function announceZoneBriefing(force)
     local parts = {}
     if rate and mins >= 3 then
         local rHex = (mins < 10) and "|cff94a3b8" or ((rate >= 4) and "|cfff87171" or ((rate >= 1) and "|cfff59e0b" or "|cff34d399"))
-        local heatLbl = (mins < 10) and "low sample" or ((rate >= 4) and "Hot" or ((rate >= 1) and "Active" or "Quiet"))
-        table.insert(parts, string.format("%s%.1f enemies/hr|r (%s)", rHex, rate, heatLbl))
+        local heatLbl = (mins < 10) and "low sample" or ((rate >= 4) and "Hot" or ((rate >= 1) and "Active" or "Low traffic"))
+        table.insert(parts, string.format("All recorded: %s%.1f enemies/hr|r (%s; %d sightings in %dm)", rHex, rate, heatLbl, sightings, mins))
+    else
+        table.insert(parts, "Traffic unknown (<3m recorded)")
     end
+    table.insert(parts, VTraffic.Summary(zone))
     if zKills > 0 or zDeaths > 0 then
         table.insert(parts, string.format("Zone record: |cff34d399%dK|r-|cfff87171%dD|r", zKills, zDeaths))
     end
@@ -2798,8 +2899,8 @@ local function buildBookFrame()
     attachTooltip(tabTraffic, {
         title = "Zone Enemy Traffic Forecast",
         lines = {
-            "Measures how many unique enemy players you spot per hour in each zone.",
-            "Broken down by time of day (Night / Morn / Aftn / Prime) so you know when a zone is hot or quiet.",
+            "Measures enemy sightings per hour across all recorded time in each zone.",
+            "Time-of-day totals combine visits. Recent visits are tracked separately from now on; low traffic does not mean safe.",
         },
     })
     f._tabTraffic = tabTraffic
@@ -3244,12 +3345,12 @@ refreshBookFrame = function()
             if killSubTab == "DEATHS" then
                 f._empty:SetText("No World PvP deaths logged yet.\nOnly PvP deaths attributed to an enemy player are counted (never PvE).")
             else
-                f._empty:SetText("No World PvP kills logged yet.\nAuto-records kills (level, class, zone, relative lvl) — or use /vig kill [note].")
+                f._empty:SetText("No World PvP kills logged yet.\nFight an opposing-faction player to get started, or use /vig kill [note].")
             end
         elseif bookTab == "BGLOG" then
             f._empty:SetText("No Battleground matches logged yet.\nQueue up for WSG / AB / AV — Vigilance tracks KB, HK, Deaths & W-L automatically.")
         elseif bookTab == "TRAFFIC" then
-            f._empty:SetText("No enemy traffic logged yet.\nRoam open-world zones — logs minutes & enemy sightings/hr by hour of day.")
+            f._empty:SetText("No enemy traffic recorded yet; danger is unknown.\nRoam open-world zones to record time and enemy sightings.")
         else
             f._empty:SetText("No enemy players spotted yet.\nTurn on Enemy Nameplates (V) and roam contested zones!")
         end
@@ -3718,7 +3819,7 @@ refreshBookFrame = function()
                     return "|cff64748b" .. lbl .. ":--|r"
                 end
                 local br = (b.e / math.max(1, b.m)) * 60
-                local bh = (br >= 4) and "|cfff87171" or ((br >= 1) and "|cfff59e0b" or "|cff34d399")
+                local bh = (b.m < 10) and "|cff94a3b8" or ((br >= 4) and "|cfff87171" or ((br >= 1) and "|cfff59e0b" or "|cff34d399"))
                 return string.format("%s:%s%.1f|r", lbl, bh, br)
             end
             local b = tr.blocks
@@ -3728,18 +3829,25 @@ refreshBookFrame = function()
             r._del:Show()
             attachTooltip(r._del, {
                 title = "Clear Zone Traffic",
-                lines = { "Resets saved enemy traffic history for " .. tostring(tr.zone) .. "." },
+                lines = { "Clears aggregate traffic and recorded visits for " .. tostring(tr.zone) .. "." },
             })
             r._del:SetScript("OnClick", function()
                 if VG.db and VG.db.traffic then VG.db.traffic[tr.zone] = nil end
+                if VG.db and VG.db.trafficVisits then VG.db.trafficVisits[tr.zone] = nil end
                 sessionTraffic[tr.zone] = nil
+                if VTraffic.active and VTraffic.active.zone == tr.zone then
+                    VTraffic.active = nil
+                    VTraffic.Sync(true)
+                end
                 refreshBookFrame()
             end)
             r:SetScript("OnEnter", function(self)
                 GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
                 GameTooltip:AddLine(tr.zone .. " — Enemy Traffic", 0.22, 0.74, 0.97)
-                GameTooltip:AddDoubleLine("Overall Rate:", string.format("%.1f enemies/hr (%d in %s)", rate, tr.totalEnemies or 0, durStr),
+                GameTooltip:AddDoubleLine("Recorded Rate:", string.format("%.1f enemies/hr (%d sightings in %s)", rate, tr.totalEnemies or 0, durStr),
                     0.75, 0.82, 0.90, 1, 1, 1)
+                GameTooltip:AddLine("Aggregate traffic has no visit dates. Low traffic does not mean safe. Aggregate sightings may credit a minimum of 1 minute.", 0.58, 0.64, 0.72, true)
+                VTraffic.AddTooltip(tr.zone)
                 if tr.lowSample then
                     GameTooltip:AddLine("Low Sample (<10m logged): sorted below confident zones so brief fly-throughs don't skew rankings.", 0.96, 0.62, 0.04, true)
                 end
@@ -3753,15 +3861,16 @@ refreshBookFrame = function()
                 end
                 GameTooltip:AddLine(" ")
                 GameTooltip:AddLine("Time Blocks: Night 00-06 · Morn 06-12 · Aftn 12-18 · Prime 18-24", 0.58, 0.64, 0.72)
+                GameTooltip:AddLine("Grey rates have fewer than 10 minutes recorded for that period.", 0.58, 0.64, 0.72, true)
                 GameTooltip:AddLine("Observed Hours (Local Clock):", 0.58, 0.64, 0.72)
                 for hr = 0, 23 do
                     local hb = tr.hours[hr]
                     if hb and ((hb.m or 0) > 0 or (hb.e or 0) > 0) then
                         local em = math.max(1, hb.m or 0)
                         local hrRate = ((hb.e or 0) / em) * 60
-                        local hrR, hrG, hrB = (hrRate >= 4) and 0.96 or ((hrRate >= 1) and 0.96 or 0.20),
-                            (hrRate >= 4) and 0.36 or ((hrRate >= 1) and 0.62 or 0.83),
-                            (hrRate >= 4) and 0.36 or ((hrRate >= 1) and 0.04 or 0.60)
+                        local hrR, hrG, hrB = (em < 10) and 0.58 or ((hrRate >= 1) and 0.96 or 0.20),
+                            (em < 10) and 0.64 or ((hrRate >= 4) and 0.36 or ((hrRate >= 1) and 0.62 or 0.83)),
+                            (em < 10) and 0.72 or ((hrRate >= 4) and 0.36 or ((hrRate >= 1) and 0.04 or 0.60))
                         GameTooltip:AddDoubleLine(
                             string.format("  %02d:00 - %02d:59", hr, hr),
                             string.format("%.1f/hr (%d in %dm)", hrRate, hb.e or 0, em),
@@ -3906,6 +4015,7 @@ end
 local function onUnitTooltip(tooltip)
     if not tooltip or not VG.db then return end
     if VG.db.unitTooltips == false then return end -- Player Tooltip Notes breaker
+    if VG.db.shiftOnlyTooltips == true and not (IsShiftKeyDown and IsShiftKeyDown()) then return end -- Shift-Only Tooltips breaker
     if InCombatLockdown and InCombatLockdown() then return end
     if not tooltip.GetUnit then return end
     local okU, _, unit = pcall(tooltip.GetUnit, tooltip)
@@ -4806,18 +4916,32 @@ local BREAKER_DEFS = {
         off  = "Enemy tooltips show only the normal game text.",
     },
     {
+        key  = "shiftOnlyTooltips",
+        name = "Shift-Only Tooltips",
+        default = false,
+        desc = "When ON, Vigilance keeps enemy player tooltips completely vanilla unless you are holding Shift (requires Player Tooltip Notes ON).",
+        off  = "Enemy tooltip notes show on every mouseover whenever Player Tooltip Notes is ON (default).",
+    },
+    {
         key  = "showMinimap",
         name = "Minimap Icon",
         desc = "The round VIG button on the minimap ring. Left-click opens the Grudge Book, right-click opens the Kill / BG log, drag to move it.",
-        off  = "The minimap button hides at once. Use /vig book or the gear icon instead.",
+        off  = "The minimap button hides at once. Use /vig book or Esc -> Options -> AddOns instead.",
         cmd  = "/vig minimap",
+    },
+    {
+        key  = "loginBanner",
+        name = "Login Chat Banner",
+        default = false,
+        desc = "Prints a startup summary line in chat when logging in or reloading.",
+        off  = "Silent login with zero chat messages on login or /reload (default).",
     },
 }
 
 -- MINIMAL = quiet Grudge Book + World PvP K/D log
 local BREAKER_MINIMAL_OFF = {
     "enabled", "sound", "targetAlert", "twinkAlerts", "rivalPing",
-    "entryBriefing", "mapOverlay", "bgForecast", "unitTooltips",
+    "entryBriefing", "mapOverlay", "bgForecast", "unitTooltips", "shiftOnlyTooltips", "loginBanner",
 }
 local BREAKER_MINIMAL_ON = { "showMinimap", "trackKD" }
 
@@ -4914,10 +5038,45 @@ end
 
 local function breakerAllOn_OnClick()
     for _, def in ipairs(BREAKER_DEFS) do
-        if def.key then setBreaker(def.key, true) end
+        if def.key then
+            -- Keep Shift-Only Tooltips OFF on ALL ON so enemy tooltip notes stay visible without holding Shift
+            setBreaker(def.key, def.key ~= "shiftOnlyTooltips")
+        end
     end
     applyBreakers()
     print("|cff38bdf8[Vigilance]|r Breaker Panel: |cff34d399ALL modules ON|r.")
+end
+
+function VG.ResetBreakersToDefaults()
+    if not VG.db then return end
+    for _, def in ipairs(BREAKER_DEFS) do
+        if def.key then
+            setBreaker(def.key, def.default ~= false)
+        end
+    end
+    applyBreakers()
+    print("|cff38bdf8[Vigilance]|r Breaker Panel reset to factory defaults.")
+end
+
+function VG.ResetPositions()
+    if not VG.db then return end
+    VG.db.threatPos = { point = "TOP", x = 0, y = -110 }
+    VG.db.bgPos = { point = "TOPRIGHT", x = -220, y = -110 }
+    VG.db.minimapAngle = 144
+    if threatFrame then
+        threatFrame:ClearAllPoints()
+        threatFrame:SetPoint("TOP", UIParent, "TOP", 0, -110)
+    end
+    if bgFrame then
+        bgFrame:ClearAllPoints()
+        bgFrame:SetPoint("TOPRIGHT", UIParent, "TOPRIGHT", -220, -110)
+    end
+    if bookFrame then
+        bookFrame:ClearAllPoints()
+        bookFrame:SetPoint("CENTER", UIParent, "CENTER", 0, 20)
+    end
+    ensureMinimapButton()
+    print("|cff38bdf8[Vigilance]|r Threat HUD, BG HUD, Grudge Book & Minimap positions reset.")
 end
 
 local function breakerMinimal_OnClick()
@@ -4938,7 +5097,7 @@ end
 local function buildBreakerPanel()
     if breakerPanel then return breakerPanel end
     local f = CreateFrame("Frame", "VigilanceBreakerPanel", UIParent, "BackdropTemplate")
-    f:SetSize(450, 480)
+    f:SetSize(480, 500)
     f:SetPoint("CENTER", UIParent, "CENTER", 0, 10)
     f:SetFrameStrata("DIALOG")
     f:SetToplevel(true)
@@ -4966,24 +5125,32 @@ local function buildBreakerPanel()
     local closeBtn = makeButton(hdr, "×", 20, 18, breakerClose_OnClick)
     closeBtn:SetPoint("RIGHT", -5, 0)
 
-    local minimalBtn = makeButton(hdr, "MINIMAL", 58, 18, breakerMinimal_OnClick)
+    local minimalBtn = makeButton(hdr, "MINIMAL", 54, 18, breakerMinimal_OnClick)
     minimalBtn:SetPoint("RIGHT", closeBtn, "LEFT", -4, 0)
     minimalBtn._label:SetFont(STANDARD_TEXT_FONT, 8, "")
     attachTooltip(minimalBtn, {
         title = "MINIMAL",
         lines = {
             "Strips Vigilance down to a quiet Grudge Book + World PvP K/D log.",
-            { "OFF: Threat Radar HUD, Audio Pings, Target-You, Twink Alerts, Rival Chat Pings, Zone/BG Briefings, World Map Pins, BG Forecast & HUD, Tooltip Notes.", 0.96, 0.62, 0.42 },
+            { "OFF: Threat Radar HUD, Audio Pings, Target-You, Twink Alerts, Rival Chat Pings, Zone/BG Briefings, World Map Pins, BG Forecast & HUD, Tooltip Notes, Login Banner.", 0.96, 0.62, 0.42 },
             { "ON: Minimap Icon, World PvP K/D Logging. Traffic and the level filter stay as they are.", 0.20, 0.85, 0.52 },
         },
     }, "ANCHOR_BOTTOM")
 
-    local allOnBtn = makeButton(hdr, "ALL ON", 50, 18, breakerAllOn_OnClick)
-    allOnBtn:SetPoint("RIGHT", minimalBtn, "LEFT", -4, 0)
+    local defBtn = makeButton(hdr, "DEFAULTS", 58, 18, VG.ResetBreakersToDefaults)
+    defBtn:SetPoint("RIGHT", minimalBtn, "LEFT", -4, 0)
+    defBtn._label:SetFont(STANDARD_TEXT_FONT, 8, "")
+    attachTooltip(defBtn, {
+        title = "DEFAULTS",
+        lines = { "Resets every breaker to its factory default (all standard features ON; Shift-Only Tooltips and Login Chat Banner OFF)." },
+    }, "ANCHOR_BOTTOM")
+
+    local allOnBtn = makeButton(hdr, "ALL ON", 46, 18, breakerAllOn_OnClick)
+    allOnBtn:SetPoint("RIGHT", defBtn, "LEFT", -4, 0)
     allOnBtn._label:SetFont(STANDARD_TEXT_FONT, 8, "")
     attachTooltip(allOnBtn, {
         title = "ALL ON",
-        lines = { "Turns every breaker ON and applies the change right away." },
+        lines = { "Turns all feature breakers ON (keeps Shift-Only Tooltips OFF so enemy notes remain visible without holding Shift)." },
     }, "ANCHOR_BOTTOM")
 
     local sub = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
@@ -4999,7 +5166,7 @@ local function buildBreakerPanel()
     sf:SetPoint("BOTTOMRIGHT", -30, 30)
     if sf.SetClipsChildren then sf:SetClipsChildren(true) end
     local content = CreateFrame("Frame", nil, sf)
-    content:SetSize(410, 1)
+    content:SetSize(440, 1)
     sf:SetScrollChild(content)
 
     f._rows = {}
@@ -5072,8 +5239,16 @@ local function buildBreakerPanel()
     foot:SetTextColor(COLORS.muted[1], COLORS.muted[2], COLORS.muted[3], 1)
     foot:SetText("Flips apply instantly and persist across /reload.")
 
+    local resetPosBtn = makeButton(f, "RESET POS", 66, 18, VG.ResetPositions)
+    resetPosBtn:SetPoint("BOTTOMRIGHT", -10, 6)
+    resetPosBtn._label:SetFont(STANDARD_TEXT_FONT, 8, "")
+    attachTooltip(resetPosBtn, {
+        title = "Reset Positions",
+        lines = { "Resets the Threat Radar HUD, BG HUD, Grudge Book, and VIG minimap icon back to factory positions (/vig reset)." },
+    }, "ANCHOR_TOP")
+
     local count = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    count:SetPoint("BOTTOMRIGHT", -12, 10)
+    count:SetPoint("RIGHT", resetPosBtn, "LEFT", -10, 0)
     count:SetFont(STANDARD_TEXT_FONT, 9, "OUTLINE")
     f._count = count
 
@@ -5100,6 +5275,7 @@ end
 -- all frames touched are Vigilance-owned, non-secure frames).
 local function applyBreakersCore()
     if not VG.db then return end
+    VTraffic.Sync(true)
 
     -- Threat Radar HUD
     if not VG.db.enabled and not previewActive then
@@ -5159,6 +5335,61 @@ function VG.ToggleBreakerPanel()
         f:Hide()
     else
         VG.OpenBreakerPanel()
+    end
+end
+
+function VG.RegisterBlizzardOptions()
+    if VG._optionsRegistered then return end
+    VG._optionsRegistered = true
+    local panel = CreateFrame("Frame", "VigilanceOptionsPanel")
+    panel.name = "Vigilance"
+
+    local title = panel:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    title:SetPoint("TOPLEFT", 16, -16)
+    title:SetText("Vigilance  |cff64748bv" .. tostring(VG.VERSION) .. "|r")
+
+    local desc = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    desc:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -8)
+    desc:SetWidth(540)
+    desc:SetJustifyH("LEFT")
+    desc:SetText("Zero-CLEU World PvP threat radar, Grudge Book, Rival map pins, separated World/BG K/D tracker, and BG matchup forecast for WoW: Forever.")
+
+    local openBtn = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
+    openBtn:SetSize(160, 26)
+    openBtn:SetPoint("TOPLEFT", desc, "BOTTOMLEFT", 0, -18)
+    openBtn:SetText("Open Grudge Book")
+    openBtn:SetScript("OnClick", function()
+        local bf = buildBookFrame()
+        if bf:IsShown() then bf:Hide() else bf:Show(); refreshBookFrame() end
+    end)
+
+    local brkBtn = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
+    brkBtn:SetSize(170, 26)
+    brkBtn:SetPoint("LEFT", openBtn, "RIGHT", 10, 0)
+    brkBtn:SetText("Open Breaker Panel")
+    brkBtn:SetScript("OnClick", function()
+        VG.OpenBreakerPanel()
+    end)
+
+    local rstBtn = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
+    rstBtn:SetSize(170, 26)
+    rstBtn:SetPoint("LEFT", brkBtn, "RIGHT", 10, 0)
+    rstBtn:SetText("Reset HUD Positions")
+    rstBtn:SetScript("OnClick", function()
+        VG.ResetPositions()
+    end)
+
+    local cmds = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    cmds:SetPoint("TOPLEFT", openBtn, "BOTTOMLEFT", 0, -18)
+    cmds:SetWidth(540)
+    cmds:SetJustifyH("LEFT")
+    cmds:SetText("|cff38bdf8Slash Commands:|r  /vig book  ·  /vig breakers (settings)  ·  /vig kd  ·  /vig brief  ·  /vig reset")
+
+    if Settings and Settings.RegisterCanvasLayoutCategory and Settings.RegisterAddOnCategory then
+        local ok, cat = pcall(Settings.RegisterCanvasLayoutCategory, panel, panel.name)
+        if ok and cat then pcall(Settings.RegisterAddOnCategory, cat) end
+    elseif InterfaceOptions_AddCategory then
+        pcall(InterfaceOptions_AddCategory, panel)
     end
 end
 
@@ -5263,6 +5494,7 @@ safeRegEv("CHAT_MSG_BG_SYSTEM_NEUTRAL")
 safeRegEv("CHAT_MSG_BG_SYSTEM_ALLIANCE")
 safeRegEv("CHAT_MSG_BG_SYSTEM_HORDE")
 safeRegEv("CHAT_MSG_SYSTEM")
+safeRegEv("MODIFIER_STATE_CHANGED")
 
 local ticker = nil
 local bgTickCount = 0
@@ -5273,8 +5505,10 @@ evFrame:SetScript("OnEvent", function(_, event, arg1)
         hookWorldMap()
         ensureMinimapButton()
         hookBGScoreboardFrames()
+        VG.RegisterBlizzardOptions()
         if not ticker and C_Timer and C_Timer.NewTicker then
             ticker = C_Timer.NewTicker(2.0, function()
+                VTraffic.Sync(true)
                 if isInBattleground() then
                     bgTickCount = bgTickCount + 1
                     if bgTickCount >= 3 then
@@ -5314,9 +5548,13 @@ evFrame:SetScript("OnEvent", function(_, event, arg1)
                 end
             end)
         end
-        print("|cff38bdf8[Vigilance]|r v" .. VG.VERSION .. " loaded. /vig book · /vig kills · /vig traffic · /vig test.")
+        if VG.db and VG.db.loginBanner == true then
+            print("|cff38bdf8[Vigilance]|r v" .. VG.VERSION .. " loaded. /vig book · /vig kills · /vig traffic · /vig test.")
+        end
 
     elseif event == "PLAYER_ENTERING_WORLD" or event == "ZONE_CHANGED_NEW_AREA" then
+        VTraffic.ready = true
+        VTraffic.Sync(event == "PLAYER_ENTERING_WORLD")
         previewActive = false
         threats = {}
         engaged = {}
@@ -5409,7 +5647,31 @@ evFrame:SetScript("OnEvent", function(_, event, arg1)
             end
         end
 
+    elseif event == "MODIFIER_STATE_CHANGED" then
+        if arg1 ~= "LSHIFT" and arg1 ~= "RSHIFT" then return end
+        if not VG.db or VG.db.unitTooltips == false or VG.db.shiftOnlyTooltips ~= true then return end
+        if InCombatLockdown and InCombatLockdown() then return end
+        if not GameTooltip or not GameTooltip:IsShown() then return end
+        if GameTooltip.IsForbidden and GameTooltip:IsForbidden() then return end
+        local now = GetTime and GetTime() or 0
+        if GameTooltip._amShiftRefreshT == now then return end
+        if GameTooltip.GetUnit then
+            local okU, _, u = pcall(GameTooltip.GetUnit, GameTooltip)
+            if okU and (not isSecret(u)) and type(u) == "string" and u ~= "" then
+                if (not UnitExists) or safeCall(UnitExists, u) then
+                    GameTooltip._amShiftRefreshT = now
+                    if GameTooltip.SetUnit then
+                        pcall(GameTooltip.SetUnit, GameTooltip, u)
+                    elseif GameTooltip.RefreshData then
+                        pcall(GameTooltip.RefreshData, GameTooltip)
+                    end
+                end
+            end
+        end
+
     elseif event == "PLAYER_LOGOUT" then
+        VTraffic.Finish("logout")
+        VTraffic.ready = false
         if isInBattleground() then
             syncBattlegroundRecord(true)
         end
@@ -5632,17 +5894,7 @@ SlashCmdList["VIGILANCE"] = function(msg)
         VG.ApplyBreakers()
         print("|cff38bdf8[Vigilance]|r World PvP Threat Radar: " .. (VG.db.enabled and "ENABLED" or "PAUSED"))
     elseif cmd == "reset" then
-        VG.db.threatPos = { point = "TOP", x = 0, y = -110 }
-        VG.db.bgPos = { point = "TOPRIGHT", x = -220, y = -110 }
-        if threatFrame then
-            threatFrame:ClearAllPoints()
-            threatFrame:SetPoint("TOP", UIParent, "TOP", 0, -110)
-        end
-        if bgFrame then
-            bgFrame:ClearAllPoints()
-            bgFrame:SetPoint("TOPRIGHT", UIParent, "TOPRIGHT", -220, -110)
-        end
-        print("|cff38bdf8[Vigilance]|r Panel positions reset.")
+        VG.ResetPositions()
     elseif cmd == "bg" then
         if VG.db and VG.db.bgForecast == false then
             print("|cff38bdf8[Vigilance]|r BG Forecast & HUD is OFF. Turn it back on in /vig breakers.")
